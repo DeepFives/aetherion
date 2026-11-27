@@ -52,11 +52,12 @@ fn hsv_to_color(h: f32, s: f32, v: f32, a: f32) -> Color {
 fn seed_orbital_sonar(canvas: &mut Canvas) {
     let cx = canvas.width * 0.5;
     let cy = canvas.height * 0.5;
+    let h = canvas.height;
 
     // Central emitter — 2.5 s beat interval (within spec's 1.5–4.0 s range).
     canvas
         .nodes
-        .push(physics::Node::new_emitter(cx, cy, 2.5));
+        .push(physics::Node::new_emitter(cx, cy, 2.5, h));
 
     // Six resonators arranged in a circle of radius 160 px around the emitter.
     // The radius is chosen so the emitter's first ripple reaches them at
@@ -67,7 +68,7 @@ fn seed_orbital_sonar(canvas: &mut Canvas) {
         let angle = i as f32 * std::f32::consts::TAU / n_resonators as f32;
         let x = cx + ring_radius * angle.cos();
         let y = cy + ring_radius * angle.sin();
-        canvas.nodes.push(physics::Node::new_resonator(x, y));
+        canvas.nodes.push(physics::Node::new_resonator(x, y, h));
     }
 }
 
@@ -113,6 +114,15 @@ async fn main() {
         }
         if is_key_pressed(KeyCode::Key2) {
             canvas.active_kind = NodeKind::Resonator;
+        }
+
+        // S: cycle the active scale (D Min Pent → C Lydian → F# Hirajoshi →
+        //    A Dorian → wraps back).  Every existing node requantizes on its
+        //    next strike because frequency is derived from (degree, active_scale)
+        //    at trigger time.  HUD display: ticket #10 (Scale Selector widget);
+        //    for now the active scale name appears in the bottom HUD strip.
+        if is_key_pressed(KeyCode::S) {
+            canvas.cycle_scale();
         }
 
         let (mx, my) = mouse_position();
@@ -193,20 +203,32 @@ async fn main() {
         }
 
         // ── Minimal HUD strip ──────────────────────────────────────────────
-        // Show active kind indicator at the bottom.
+        // Bottom row: node selector + scale selector.
+        // Active items are drawn in WHITE over the DARKGRAY base label.
+        //
+        // Layout:
+        //   [1] Emitter  [2] Resonator        [S] < D Min Pent >
+        //   ← node selector →                 ← scale selector →
+        //
+        // Full HUD widget (ticket #10) will replace this strip.
         {
-            let label = match canvas.active_kind {
-                NodeKind::PulseEmitter => "[1] Emitter  [2] Resonator",
-                NodeKind::Resonator => "[1] Emitter  [2] Resonator",
-            };
-            let active_label = match canvas.active_kind {
+            // Node selector.
+            let node_label = "[1] Emitter  [2] Resonator";
+            let active_node_label = match canvas.active_kind {
                 NodeKind::PulseEmitter => "[1]",
                 NodeKind::Resonator => "[2]",
             };
-            draw_text(label, 16.0, screen_height() - 20.0, 18.0, DARKGRAY);
+            draw_text(node_label, 16.0, screen_height() - 20.0, 18.0, DARKGRAY);
+            draw_text(active_node_label, 16.0, screen_height() - 20.0, 18.0, WHITE);
+
+            // Scale selector — shows current scale name; [S] cycles forward.
+            let scale_name = canvas.active_scale().name;
+            let scale_label = format!("[S] < {scale_name} >");
+            // Right-align: measure approximately (macroquad has no text-width API).
+            let scale_x = screen_width() - (scale_label.len() as f32 * 8.0 + 16.0);
             draw_text(
-                active_label,
-                16.0,
+                &scale_label,
+                scale_x,
                 screen_height() - 20.0,
                 18.0,
                 WHITE,

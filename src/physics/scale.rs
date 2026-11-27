@@ -1,21 +1,55 @@
 //! Musical scale quantization for Aetherion.
 //!
-//! All Resonator pitches quantize to the active scale.  Ticket #5 scope:
-//! D Minor Pentatonic only (the default from the GLOSSARY "Scale" entry).
+//! All Resonator pitches quantize to the active scale.  Ticket #7 delivers
+//! all four named scales; D Minor Pentatonic remains the default.
 //!
-//! The spec says: "higher on canvas = higher degree" with "roughly two octaves"
-//! of range, quantized to D Minor Pentatonic.  Vertical position is provided
-//! as a normalised value in [0.0, 1.0] where 0.0 is the top of the canvas
-//! (highest pitch) and 1.0 is the bottom (lowest pitch).
+//! ## Design
+//!
+//! A node's **assigned degree** is computed once at spawn time from vertical
+//! position (`y_to_degree`).  The degree index is *scale-independent*: it is
+//! simply a bucket in a 10-slot two-octave grid.  The actual frequency is
+//! derived on demand from (degree, active_scale) so that changing the active
+//! scale *requantizes every existing node* without touching their stored state.
+//!
+//! ### Seam with ticket #6 (per-node pitch offset)
+//!
+//! Ticket #6 adds a scroll-wheel pitch offset in semitones per node.  That
+//! offset is not stored here; it lives on the node struct itself.  The public
+//! API is designed to leave room:
+//!
+//! ```ignore
+//! // ticket #6 will call:
+//! let base_freq  = degree_to_freq(node.degree, active_scale);
+//! let final_freq = semitone_to_freq(base_freq, node.pitch_offset_semitones);
+//! ```
+//!
+//! This ticket already exports both primitives; ticket #6 only needs to add
+//! the field and wire the final `semitone_to_freq` call.
+
+// ── Scale definitions ─────────────────────────────────────────────────────────
+
+/// A named musical scale: semitone offsets above the root, covering two octaves.
+///
+/// Each scale provides exactly 10 degrees (5 notes × 2 octaves) so the
+/// degree-index space is uniform across all scales and canvas positions map
+/// to consistent buckets regardless of which scale is active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scale {
+    /// Short human-readable label for HUD display (e.g. `"D Min Pent"`).
+    pub name: &'static str,
+    /// Semitone offsets above `root_hz`, two octaves, exactly 10 entries.
+    pub semitones: &'static [i32],
+    /// Root frequency in Hz.
+    pub root_hz: f32,
+}
+
+// ── D Minor Pentatonic (default) ──────────────────────────────────────────────
 
 /// D Minor Pentatonic intervals in semitones above D, covering two octaves.
 ///
-/// D Minor Pentatonic: D, F, G, A, C (degrees 0,2,3,5,7 in diatonic terms).
-/// Intervals above D: 0, 3, 5, 7, 10, 12, 15, 17, 19, 22 semitones
-/// (the pattern repeats at the octave).
-///
-/// Two octaves gives 10 pitches (5 per octave × 2), rooted at D3 (146.83 Hz)
-/// so the range spans D3–C5, comfortably in the mid-to-upper register.
+/// D Minor Pentatonic: D, F, G, A, C (degrees 0,3,5,7,10 relative to D).
+/// Two octaves: 0, 3, 5, 7, 10, 12, 15, 17, 19, 22.
+/// Root: D3 = 146.832 Hz (MIDI 50; A4=440 at MIDI 69, offset −19 semitones).
 pub const D_MINOR_PENTATONIC_SEMITONES: &[i32] = &[0, 3, 5, 7, 10, 12, 15, 17, 19, 22];
 
 /// Root frequency: D3 = 146.832 Hz.
@@ -25,36 +59,161 @@ pub const D_MINOR_PENTATONIC_SEMITONES: &[i32] = &[0, 3, 5, 7, 10, 12, 15, 17, 1
 /// f = 440 * 2^(-19/12) ≈ 146.832 Hz.
 pub const D3_HZ: f32 = 146.832;
 
-/// Map a normalised canvas Y position to a frequency in Hz, quantized to
-/// D Minor Pentatonic.
+/// The D Minor Pentatonic scale (default on startup, GLOSSARY "Scale").
+pub const SCALE_D_MINOR_PENTATONIC: Scale = Scale {
+    name: "D Min Pent",
+    semitones: D_MINOR_PENTATONIC_SEMITONES,
+    root_hz: D3_HZ,
+};
+
+// ── C Lydian ─────────────────────────────────────────────────────────────────
+
+/// C Lydian intervals in semitones above C, covering two octaves.
+///
+/// Lydian mode: C, D, E, F#, G, A, B (seven notes).
+/// We pick 5 characteristically Lydian pitches per octave for a 10-note table:
+/// root (0), major second (2), major third (4), augmented fourth (6),
+/// major seventh (11) — giving a dreamy, raised-fourth flavour.
+/// Pattern: 0, 2, 4, 6, 11 | +12 → 12, 14, 16, 18, 23.
+///
+/// Root: C3 = 130.813 Hz (MIDI 48; A4=440 at MIDI 69, offset −21 semitones).
+/// f = 440 × 2^(−21/12) ≈ 130.813 Hz.
+pub const C_LYDIAN_SEMITONES: &[i32] = &[0, 2, 4, 6, 11, 12, 14, 16, 18, 23];
+
+/// Root frequency: C3 = 130.813 Hz.
+pub const C3_HZ: f32 = 130.813;
+
+/// The C Lydian scale (spec §4B: "dreamy/space").
+pub const SCALE_C_LYDIAN: Scale = Scale {
+    name: "C Lydian",
+    semitones: C_LYDIAN_SEMITONES,
+    root_hz: C3_HZ,
+};
+
+// ── F# Hirajoshi ─────────────────────────────────────────────────────────────
+
+/// F# Hirajoshi intervals in semitones above F#, covering two octaves.
+///
+/// Hirajoshi (traditional Japanese pentatonic): root, major 2nd, minor 3rd,
+/// perfect 5th, minor 6th — semitones: 0, 2, 3, 7, 8.
+/// Two octaves: 0, 2, 3, 7, 8, 12, 14, 15, 19, 20.
+///
+/// Root: F#3 = 185.000 Hz (MIDI 54; A4=440 at MIDI 69, offset −15 semitones).
+/// f = 440 × 2^(−15/12) ≈ 185.000 Hz.
+pub const F_SHARP_HIRAJOSHI_SEMITONES: &[i32] = &[0, 2, 3, 7, 8, 12, 14, 15, 19, 20];
+
+/// Root frequency: F#3 ≈ 185.000 Hz.
+pub const F_SHARP_3_HZ: f32 = 185.000;
+
+/// The F# Hirajoshi scale (spec §4B: "glassy/water").
+pub const SCALE_F_SHARP_HIRAJOSHI: Scale = Scale {
+    name: "F# Hirajoshi",
+    semitones: F_SHARP_HIRAJOSHI_SEMITONES,
+    root_hz: F_SHARP_3_HZ,
+};
+
+// ── A Dorian ──────────────────────────────────────────────────────────────────
+
+/// A Dorian intervals in semitones above A, covering two octaves.
+///
+/// Dorian mode: root, major 2nd, minor 3rd, perfect 4th, perfect 5th,
+/// major 6th, minor 7th — a minor mode with a raised (major) sixth.
+/// We pick 5 Dorian pitches per octave: root (0), major 2nd (2),
+/// perfect 4th (5), perfect 5th (7), major 6th (9).
+/// Two octaves: 0, 2, 5, 7, 9, 12, 14, 17, 19, 21.
+///
+/// Root: A3 = 220.000 Hz (MIDI 57; A4=440 at MIDI 69, offset −12 semitones).
+/// f = 440 × 2^(−12/12) = 220.000 Hz exactly.
+pub const A_DORIAN_SEMITONES: &[i32] = &[0, 2, 5, 7, 9, 12, 14, 17, 19, 21];
+
+/// Root frequency: A3 = 220.000 Hz.
+pub const A3_HZ: f32 = 220.000;
+
+/// The A Dorian scale (spec §4B).
+pub const SCALE_A_DORIAN: Scale = Scale {
+    name: "A Dorian",
+    semitones: A_DORIAN_SEMITONES,
+    root_hz: A3_HZ,
+};
+
+// ── Scale cycle order ─────────────────────────────────────────────────────────
+
+/// All four scales in cycle order: D Min Pent → C Lydian → F# Hirajoshi →
+/// A Dorian → (wraps back to D Min Pent).
+///
+/// D Minor Pentatonic is first so it is the default at index 0.
+pub const ALL_SCALES: &[Scale] = &[
+    SCALE_D_MINOR_PENTATONIC,
+    SCALE_C_LYDIAN,
+    SCALE_F_SHARP_HIRAJOSHI,
+    SCALE_A_DORIAN,
+];
+
+// ── Degree quantization ───────────────────────────────────────────────────────
+
+/// Number of degrees in every scale (5 notes × 2 octaves).
+pub const SCALE_DEGREES: usize = 10;
+
+/// Map a normalised canvas Y position to a degree index (0 = highest pitch,
+/// `SCALE_DEGREES − 1` = lowest pitch).
+///
+/// The degree is **scale-independent**: it encodes a position in the
+/// two-octave grid.  Pass it to `degree_to_freq` together with an active
+/// `Scale` to get the final Hz value.
 ///
 /// # Arguments
 /// * `norm_y` — normalised vertical position in `[0.0, 1.0]`.
 ///   `0.0` = top of canvas (highest pitch);
 ///   `1.0` = bottom of canvas (lowest pitch).
 ///
-/// Returns the frequency in Hz for the nearest D Minor Pentatonic degree.
-///
-/// # Design
-/// The 10-note table spans two octaves.  We map `norm_y` linearly to a
-/// degree index in `[0, 9]` (flipped: low y → high index → high pitch).
-pub fn y_to_freq(norm_y: f32) -> f32 {
+/// # Returns
+/// An index in `[0, SCALE_DEGREES − 1]`.
+pub fn y_to_degree(norm_y: f32) -> usize {
     let clamped = norm_y.clamp(0.0, 1.0);
-    // Invert: top of canvas (norm_y=0) → highest degree index.
-    let scale_len = D_MINOR_PENTATONIC_SEMITONES.len() as f32;
-    // degree_f in [0.0, scale_len) — 0.0 at top (highest pitch).
-    let degree_f = clamped * (scale_len - 1.0);
-    // Round to nearest integer degree.
+    // Map [0,1] → [0, SCALE_DEGREES-1] and round to nearest integer.
+    let degree_f = clamped * (SCALE_DEGREES as f32 - 1.0);
     let degree = degree_f.round() as usize;
-    let degree = degree.min(D_MINOR_PENTATONIC_SEMITONES.len() - 1);
-
-    // Higher y_norm → lower degree index → higher pitch (canvas: top=high).
-    // degree 0 = highest pitch (top of canvas), degree 9 = lowest (bottom).
-    let semitone_above_root =
-        D_MINOR_PENTATONIC_SEMITONES[D_MINOR_PENTATONIC_SEMITONES.len() - 1 - degree];
-
-    semitone_to_freq(D3_HZ, semitone_above_root)
+    degree.min(SCALE_DEGREES - 1)
 }
+
+/// Derive frequency in Hz from a degree index and an active scale.
+///
+/// Degree 0 is the **highest** pitch (top of canvas); degree
+/// `SCALE_DEGREES − 1` is the lowest pitch (bottom of canvas).
+/// The semitone table is indexed in ascending order (index 0 = root = lowest
+/// pitch), so we reverse: semitone_index = `(SCALE_DEGREES − 1) − degree`.
+///
+/// # Panics
+/// Never panics — `degree` is always clamped to a valid index.
+pub fn degree_to_freq(degree: usize, scale: &Scale) -> f32 {
+    debug_assert_eq!(
+        scale.semitones.len(),
+        SCALE_DEGREES,
+        "scale semitone table must have exactly {SCALE_DEGREES} entries"
+    );
+    let clamped = degree.min(SCALE_DEGREES - 1);
+    // Invert: degree 0 (top of canvas) → highest semitone index.
+    let semitone_idx = (SCALE_DEGREES - 1) - clamped;
+    let semitones = scale.semitones[semitone_idx];
+    semitone_to_freq(scale.root_hz, semitones)
+}
+
+// ── Legacy single-scale API (retained for backward compatibility) ─────────────
+
+/// Map a normalised canvas Y position to a frequency in Hz, quantized to
+/// D Minor Pentatonic.
+///
+/// # Deprecated usage
+/// New code should use `y_to_degree` + `degree_to_freq` with an active
+/// `Scale`.  This wrapper is kept so existing tests remain valid; binary
+/// callers have all migrated to the two-step API.
+#[allow(dead_code)]
+pub fn y_to_freq(norm_y: f32) -> f32 {
+    let degree = y_to_degree(norm_y);
+    degree_to_freq(degree, &SCALE_D_MINOR_PENTATONIC)
+}
+
+// ── Shared primitive ──────────────────────────────────────────────────────────
 
 /// Compute frequency from a root frequency and a semitone offset.
 ///
@@ -64,11 +223,13 @@ pub fn semitone_to_freq(root_hz: f32, semitones: i32) -> f32 {
     root_hz * 2.0_f32.powf(semitones as f32 / 12.0)
 }
 
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // ── D Minor Pentatonic interval table ────────────────────────────────────
+    // ── D Minor Pentatonic table ──────────────────────────────────────────────
 
     /// The table must have exactly 10 entries (5 notes × 2 octaves).
     #[test]
@@ -88,24 +249,283 @@ mod tests {
 
     /// Last degree (index 9) is two octaves minus a minor second = 22 semitones.
     ///
-    /// D Minor Pentatonic pattern (semitones): 0,3,5,7,10 — repeat +12 →
-    /// 12,15,17,19,22.  So index 9 = 22 semitones.
+    /// D Minor Pentatonic pattern: 0,3,5,7,10 — repeat +12 → 12,15,17,19,22.
     #[test]
     fn d_minor_pentatonic_last_degree_is_22_semitones() {
         assert_eq!(D_MINOR_PENTATONIC_SEMITONES[9], 22);
     }
 
-    /// All intervals follow the D Minor Pentatonic pattern: 3,2,2,3,2 (semi)
-    /// repeating each octave.
+    /// All intervals follow the D Minor Pentatonic pattern.
     #[test]
     fn d_minor_pentatonic_intervals_are_correct() {
-        // Per octave: steps are 3, 2, 2, 3 (wrapping back), 2 to reach octave.
-        // Semitone positions: 0, 3, 5, 7, 10 | 12, 15, 17, 19, 22
         let expected = [0i32, 3, 5, 7, 10, 12, 15, 17, 19, 22];
         assert_eq!(D_MINOR_PENTATONIC_SEMITONES, &expected);
     }
 
-    // ── semitone_to_freq ─────────────────────────────────────────────────────
+    // ── C Lydian table ────────────────────────────────────────────────────────
+
+    /// C Lydian table has exactly 10 entries.
+    #[test]
+    fn c_lydian_has_ten_degrees() {
+        assert_eq!(C_LYDIAN_SEMITONES.len(), SCALE_DEGREES);
+    }
+
+    /// C Lydian first degree is 0 (root).
+    #[test]
+    fn c_lydian_starts_at_root() {
+        assert_eq!(C_LYDIAN_SEMITONES[0], 0);
+    }
+
+    /// C Lydian includes the augmented fourth (6 semitones) in the first octave.
+    #[test]
+    fn c_lydian_has_augmented_fourth() {
+        assert!(
+            C_LYDIAN_SEMITONES[..5].contains(&6),
+            "C Lydian first octave must contain the raised 4th (6 semitones)"
+        );
+    }
+
+    /// C Lydian intervals are correct.
+    #[test]
+    fn c_lydian_intervals_are_correct() {
+        let expected = [0i32, 2, 4, 6, 11, 12, 14, 16, 18, 23];
+        assert_eq!(C_LYDIAN_SEMITONES, &expected);
+    }
+
+    // ── F# Hirajoshi table ────────────────────────────────────────────────────
+
+    /// F# Hirajoshi table has exactly 10 entries.
+    #[test]
+    fn f_sharp_hirajoshi_has_ten_degrees() {
+        assert_eq!(F_SHARP_HIRAJOSHI_SEMITONES.len(), SCALE_DEGREES);
+    }
+
+    /// F# Hirajoshi starts at 0 (root).
+    #[test]
+    fn f_sharp_hirajoshi_starts_at_root() {
+        assert_eq!(F_SHARP_HIRAJOSHI_SEMITONES[0], 0);
+    }
+
+    /// Hirajoshi first octave: 0, 2, 3, 7, 8 — the characteristic minor-2nd
+    /// and minor-6th intervals.
+    #[test]
+    fn f_sharp_hirajoshi_intervals_are_correct() {
+        let expected = [0i32, 2, 3, 7, 8, 12, 14, 15, 19, 20];
+        assert_eq!(F_SHARP_HIRAJOSHI_SEMITONES, &expected);
+    }
+
+    // ── A Dorian table ────────────────────────────────────────────────────────
+
+    /// A Dorian table has exactly 10 entries.
+    #[test]
+    fn a_dorian_has_ten_degrees() {
+        assert_eq!(A_DORIAN_SEMITONES.len(), SCALE_DEGREES);
+    }
+
+    /// A Dorian starts at 0 (root).
+    #[test]
+    fn a_dorian_starts_at_root() {
+        assert_eq!(A_DORIAN_SEMITONES[0], 0);
+    }
+
+    /// A Dorian first octave includes major 6th (9 semitones) — the defining
+    /// Dorian characteristic.
+    #[test]
+    fn a_dorian_has_major_sixth() {
+        assert!(
+            A_DORIAN_SEMITONES[..5].contains(&9),
+            "A Dorian first octave must contain the major 6th (9 semitones)"
+        );
+    }
+
+    /// A Dorian intervals are correct.
+    #[test]
+    fn a_dorian_intervals_are_correct() {
+        let expected = [0i32, 2, 5, 7, 9, 12, 14, 17, 19, 21];
+        assert_eq!(A_DORIAN_SEMITONES, &expected);
+    }
+
+    // ── ALL_SCALES cycle order ────────────────────────────────────────────────
+
+    /// ALL_SCALES contains exactly four scales.
+    #[test]
+    fn all_scales_has_four_entries() {
+        assert_eq!(ALL_SCALES.len(), 4);
+    }
+
+    /// D Minor Pentatonic is first (default at startup, GLOSSARY "Scale").
+    #[test]
+    fn all_scales_default_is_d_minor_pentatonic() {
+        assert_eq!(ALL_SCALES[0], SCALE_D_MINOR_PENTATONIC);
+    }
+
+    /// The cycle order is D Min Pent → C Lydian → F# Hirajoshi → A Dorian.
+    #[test]
+    fn all_scales_cycle_order() {
+        assert_eq!(ALL_SCALES[0], SCALE_D_MINOR_PENTATONIC);
+        assert_eq!(ALL_SCALES[1], SCALE_C_LYDIAN);
+        assert_eq!(ALL_SCALES[2], SCALE_F_SHARP_HIRAJOSHI);
+        assert_eq!(ALL_SCALES[3], SCALE_A_DORIAN);
+    }
+
+    // ── y_to_degree ───────────────────────────────────────────────────────────
+
+    /// norm_y=0.0 (top) maps to degree 0 (highest pitch bucket).
+    #[test]
+    fn y_to_degree_top_is_zero() {
+        assert_eq!(y_to_degree(0.0), 0);
+    }
+
+    /// norm_y=1.0 (bottom) maps to degree SCALE_DEGREES-1 (lowest pitch bucket).
+    #[test]
+    fn y_to_degree_bottom_is_max() {
+        assert_eq!(y_to_degree(1.0), SCALE_DEGREES - 1);
+    }
+
+    /// y_to_degree is monotonically non-decreasing (higher y → higher or equal degree).
+    #[test]
+    fn y_to_degree_is_monotone() {
+        let ys: Vec<f32> = (0..=100).map(|i| i as f32 / 100.0).collect();
+        for pair in ys.windows(2) {
+            assert!(
+                y_to_degree(pair[0]) <= y_to_degree(pair[1]),
+                "y_to_degree should be non-decreasing: y={:.2}→{}, y={:.2}→{}",
+                pair[0],
+                y_to_degree(pair[0]),
+                pair[1],
+                y_to_degree(pair[1]),
+            );
+        }
+    }
+
+    // ── degree_to_freq per scale ──────────────────────────────────────────────
+
+    /// degree_to_freq: degree 0 (top) gives the HIGHEST frequency.
+    /// degree SCALE_DEGREES-1 (bottom) gives the LOWEST (root).
+    #[test]
+    fn degree_to_freq_top_is_higher_than_bottom() {
+        for scale in ALL_SCALES {
+            let top_freq = degree_to_freq(0, scale);
+            let bottom_freq = degree_to_freq(SCALE_DEGREES - 1, scale);
+            assert!(
+                top_freq > bottom_freq,
+                "scale '{}': degree 0 ({:.1} Hz) should be higher than degree {} ({:.1} Hz)",
+                scale.name,
+                top_freq,
+                SCALE_DEGREES - 1,
+                bottom_freq
+            );
+        }
+    }
+
+    /// degree_to_freq: bottom degree returns the root frequency.
+    #[test]
+    fn degree_to_freq_bottom_is_root() {
+        for scale in ALL_SCALES {
+            let bottom_freq = degree_to_freq(SCALE_DEGREES - 1, scale);
+            assert!(
+                (bottom_freq - scale.root_hz).abs() < 0.5,
+                "scale '{}': degree {} should be root {:.1} Hz, got {:.1} Hz",
+                scale.name,
+                SCALE_DEGREES - 1,
+                scale.root_hz,
+                bottom_freq
+            );
+        }
+    }
+
+    /// degree_to_freq: frequencies are monotonically non-increasing with degree.
+    #[test]
+    fn degree_to_freq_is_monotone_decreasing() {
+        for scale in ALL_SCALES {
+            for d in 0..(SCALE_DEGREES - 1) {
+                let f1 = degree_to_freq(d, scale);
+                let f2 = degree_to_freq(d + 1, scale);
+                assert!(
+                    f1 >= f2 - 0.001,
+                    "scale '{}': degree {} ({:.1} Hz) should be >= degree {} ({:.1} Hz)",
+                    scale.name,
+                    d,
+                    f1,
+                    d + 1,
+                    f2
+                );
+            }
+        }
+    }
+
+    /// D Minor Pentatonic: degree 0 → D5 ≈ 587.3 Hz.
+    ///
+    /// D3 (146.832) × 2^(22/12) ≈ 587.3 Hz.
+    #[test]
+    fn d_minor_pentatonic_degree_0_is_d5() {
+        let freq = degree_to_freq(0, &SCALE_D_MINOR_PENTATONIC);
+        let expected = semitone_to_freq(D3_HZ, 22); // 22 semitones above D3 = D5
+        assert!(
+            (freq - expected).abs() < 1.0,
+            "D Min Pent degree 0 should be D5 ≈ {expected:.1} Hz, got {freq:.1} Hz"
+        );
+    }
+
+    /// C Lydian: degree SCALE_DEGREES-1 → C3 ≈ 130.813 Hz.
+    #[test]
+    fn c_lydian_bottom_degree_is_c3() {
+        let freq = degree_to_freq(SCALE_DEGREES - 1, &SCALE_C_LYDIAN);
+        assert!(
+            (freq - C3_HZ).abs() < 0.5,
+            "C Lydian bottom degree should be C3 ≈ {C3_HZ:.1} Hz, got {freq:.1} Hz"
+        );
+    }
+
+    /// F# Hirajoshi: degree SCALE_DEGREES-1 → F#3 ≈ 185.000 Hz.
+    #[test]
+    fn f_sharp_hirajoshi_bottom_degree_is_f_sharp_3() {
+        let freq = degree_to_freq(SCALE_DEGREES - 1, &SCALE_F_SHARP_HIRAJOSHI);
+        assert!(
+            (freq - F_SHARP_3_HZ).abs() < 0.5,
+            "F# Hirajoshi bottom degree should be F#3 ≈ {F_SHARP_3_HZ:.1} Hz, got {freq:.1} Hz"
+        );
+    }
+
+    /// A Dorian: degree SCALE_DEGREES-1 → A3 = 220.000 Hz.
+    #[test]
+    fn a_dorian_bottom_degree_is_a3() {
+        let freq = degree_to_freq(SCALE_DEGREES - 1, &SCALE_A_DORIAN);
+        assert!(
+            (freq - A3_HZ).abs() < 0.5,
+            "A Dorian bottom degree should be A3 = {A3_HZ:.1} Hz, got {freq:.1} Hz"
+        );
+    }
+
+    // ── Requantization on scale switch ────────────────────────────────────────
+
+    /// Same degree, different scale → different frequency (requantization works).
+    #[test]
+    fn requantization_same_degree_different_scale_gives_different_freq() {
+        let degree = 3;
+        let f1 = degree_to_freq(degree, &SCALE_D_MINOR_PENTATONIC);
+        let f2 = degree_to_freq(degree, &SCALE_C_LYDIAN);
+        assert!(
+            (f1 - f2).abs() > 1.0,
+            "degree {degree}: D Min Pent ({f1:.1} Hz) and C Lydian ({f2:.1} Hz) \
+             should differ (requantization produces different pitch)"
+        );
+    }
+
+    /// Switching scale then back to original restores the same frequency.
+    #[test]
+    fn requantization_round_trip_restores_frequency() {
+        let degree = 5;
+        let original = degree_to_freq(degree, &SCALE_D_MINOR_PENTATONIC);
+        let _mid = degree_to_freq(degree, &SCALE_A_DORIAN);
+        let restored = degree_to_freq(degree, &SCALE_D_MINOR_PENTATONIC);
+        assert!(
+            (original - restored).abs() < 0.001,
+            "round-trip: original {original:.3} Hz != restored {restored:.3} Hz"
+        );
+    }
+
+    // ── semitone_to_freq ──────────────────────────────────────────────────────
 
     /// Unison (0 semitones) returns the root unchanged.
     #[test]
@@ -122,8 +542,6 @@ mod tests {
     }
 
     /// Perfect fifth (7 semitones) is 220 × 2^(7/12) ≈ 329.628 Hz.
-    ///
-    /// Ground truth: 220 × 2^(7/12) = 220 × 1.49831 ≈ 329.628 Hz.
     #[test]
     fn semitone_to_freq_perfect_fifth() {
         let f = semitone_to_freq(220.0, 7);
@@ -133,11 +551,9 @@ mod tests {
         );
     }
 
-    // ── y_to_freq ────────────────────────────────────────────────────────────
+    // ── y_to_freq (backward-compat wrapper) ──────────────────────────────────
 
     /// Top of canvas (norm_y=0.0) maps to the highest pitch.
-    /// Highest degree in the two-octave table = index 9 = 22 semitones.
-    /// Expected: D3 × 2^(22/12) ≈ 587.3 Hz (D5).
     #[test]
     fn y_to_freq_top_is_highest_pitch() {
         let top = y_to_freq(0.0);
@@ -145,7 +561,6 @@ mod tests {
         assert!(top > bottom, "top of canvas should be higher pitch than bottom");
 
         // Spot-check: top should be near D5 ≈ 587.3 Hz.
-        // D3 (146.832) × 2^(22/12) = 146.832 × 3.9966 ≈ 587.0
         let d5 = semitone_to_freq(D3_HZ, 22);
         assert!(
             (top - d5).abs() < 1.0,
@@ -171,17 +586,14 @@ mod tests {
         let bottom = y_to_freq(1.0);
         assert!(
             mid > bottom && mid < top,
-            "mid-canvas pitch should be between root and highest: bottom={bottom:.1}, mid={mid:.1}, top={top:.1}"
+            "mid-canvas pitch should be between root and highest: \
+             bottom={bottom:.1}, mid={mid:.1}, top={top:.1}"
         );
     }
 
     /// All output frequencies must be in the D Minor Pentatonic scale.
-    ///
-    /// Spot-checks a range of y positions and asserts each frequency matches
-    /// one of the 10 expected scale degrees (within floating-point tolerance).
     #[test]
     fn y_to_freq_always_on_scale() {
-        // Build the set of valid frequencies from the table.
         let valid_freqs: Vec<f32> = D_MINOR_PENTATONIC_SEMITONES
             .iter()
             .map(|&s| semitone_to_freq(D3_HZ, s))
@@ -207,7 +619,8 @@ mod tests {
             let f2 = y_to_freq(pair[1]);
             assert!(
                 f1 >= f2 - 0.001,
-                "y_to_freq should be non-increasing: y={:.2}→{:.1}Hz, y={:.2}→{:.1}Hz",
+                "y_to_freq should be non-increasing: \
+                 y={:.2}→{:.1}Hz, y={:.2}→{:.1}Hz",
                 pair[0],
                 f1,
                 pair[1],
