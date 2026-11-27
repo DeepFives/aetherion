@@ -1,3 +1,4 @@
+#version 100
 /* water.glsl — Aetherion bioluminescent water shader (ADR-0003)
  *
  * Receives the 200×112 wave grid as a luminance texture and renders
@@ -17,8 +18,8 @@
 precision mediump float;
 #endif
 
-varying lowp vec2 v_uv;
-varying lowp vec4 v_color;
+varying vec2 v_uv;
+varying vec4 v_color;
 
 uniform sampler2D u_heights;
 uniform float     u_time;
