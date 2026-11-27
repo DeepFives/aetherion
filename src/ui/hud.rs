@@ -388,6 +388,22 @@ impl HudState {
     }
 }
 
+// ── Label helpers (testable) ──────────────────────────────────────────────────
+
+/// Format the scale selector label with the `[S]` keybind hint.
+///
+/// Returns a string like `"[S] < D Min Pent >"` so the `S` shortcut
+/// is visible to keyboard users without consulting external docs.
+pub fn scale_selector_label(scale_name: &str) -> String {
+    format!("[S] < {scale_name} >")
+}
+
+/// The `[P]` hint string for the constellation row.
+///
+/// Rendered at the left edge of the constellation row to show that `P`
+/// (Pattern) cycles through the built-in constellations.
+pub const CONSTELLATION_ROW_HINT: &str = "[P]";
+
 // ── Pure conversion helpers (testable) ───────────────────────────────────────
 
 /// Map a normalised slider position [0, 1] to a Pulse Tempo multiplier.
@@ -724,5 +740,39 @@ mod tests {
         let inside_y = SH - hud.bar_height() / 2.0;
         assert!(hud.contains(640.0, inside_y, SH));
         assert!(!hud.contains(640.0, 100.0, SH));
+    }
+
+    // ── Keybind hint labels (fix #5) ─────────────────────────────────────────
+
+    /// Scale selector label includes the [S] hint.
+    #[test]
+    fn scale_selector_label_includes_s_hint() {
+        let label = scale_selector_label("D Min Pent");
+        assert!(
+            label.contains("[S]"),
+            "scale selector label must contain [S] hint; got: {label}"
+        );
+        assert!(
+            label.contains("D Min Pent"),
+            "scale selector label must include the scale name; got: {label}"
+        );
+        // Format: "[S] < {name} >".
+        assert_eq!(label, "[S] < D Min Pent >");
+    }
+
+    /// Scale selector label format matches "[S] < {name} >".
+    #[test]
+    fn scale_selector_label_format_is_correct() {
+        let label = scale_selector_label("C Lydian");
+        assert_eq!(label, "[S] < C Lydian >");
+    }
+
+    /// CONSTELLATION_ROW_HINT contains the [P] key hint.
+    #[test]
+    fn constellation_row_hint_is_p() {
+        assert!(
+            CONSTELLATION_ROW_HINT.contains("[P]"),
+            "constellation row hint must contain [P]; got: {CONSTELLATION_ROW_HINT}"
+        );
     }
 }

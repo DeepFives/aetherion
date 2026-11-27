@@ -10,15 +10,9 @@ pub mod scale;
 pub mod wave_grid;
 
 use scale::{degree_to_freq, semitone_to_freq, y_to_degree, Scale, ALL_SCALES, SCALE_DEGREES};
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 // ── Constants ────────────────────────────────────────────────────────────────
-
-/// Maximum number of ripples tracked simultaneously.
-/// Ripples that have expanded beyond their max_radius are removed each frame.
-/// Reserved for future capacity-enforcement (ticket #11+).
-#[allow(dead_code)]
-pub const MAX_RIPPLES: usize = 128;
 
 /// Ripple propagation speed in canvas pixels per second.
 /// Tuned for 1280×720 so a ripple crosses the canvas in ~1.5 s.
@@ -69,15 +63,21 @@ pub const SUB_ANCHOR_HUE: f32 = 0.694; // 250/360
 /// amplitude at the node exceeds a fixed threshold constant".
 pub const SUB_ANCHOR_THRESHOLD: f32 = 0.3;
 
-/// Cooldown after a Sub-Anchor triggers: same as Resonator (ADR-0004 applies).
-/// Reserved for future calibration; the actual cooldown used is `RESONATOR_COOLDOWN_SECS`.
-#[allow(dead_code)]
-pub const SUB_ANCHOR_COOLDOWN_SECS: f32 = RESONATOR_COOLDOWN_SECS;
-
-/// Maximum scroll-wheel pitch offset in semitones, in either direction.
+/// Maximum scroll-wheel pitch offset in scale degrees, in either direction.
 ///
-/// Two octaves = 24 semitones.  Clamped to [-24, +24].
-pub const PITCH_OFFSET_MAX_SEMITONES: i32 = 24;
+/// The two-octave grid has `SCALE_DEGREES = 10` entries (indices 0–9).
+/// An offset of ±(SCALE_DEGREES-1) can reach any entry from any starting
+/// degree, so we clamp to that range.
+pub const PITCH_OFFSET_MAX_DEGREES: i32 = (SCALE_DEGREES - 1) as i32;
+
+/// Minimum beat interval for a user-spawned Pulse Emitter (spec §4A).
+pub const BEAT_INTERVAL_MIN_SECS: f32 = 1.5;
+
+/// Maximum beat interval for a user-spawned Pulse Emitter (spec §4A).
+pub const BEAT_INTERVAL_MAX_SECS: f32 = 4.0;
+
+/// Beat interval step per scroll-wheel click (0.25 s gives 10 steps over the range).
+pub const BEAT_INTERVAL_STEP_SECS: f32 = 0.25;
 
 /// Duration of the soft canvas fade-out triggered by the C key (seconds).
 pub const CLEAR_FADE_SECS: f32 = 0.5;
@@ -130,18 +130,51 @@ pub struct Node {
     /// from (degree, active_scale) at trigger time, so changing the active
     /// scale requantizes every existing node.
     pub degree: usize,
-    /// Per-node scroll-wheel pitch offset in semitones.
+    /// Per-node scroll-wheel pitch offset in **scale degrees**.
     ///
-    /// Clamped to `[-PITCH_OFFSET_MAX_SEMITONES, +PITCH_OFFSET_MAX_SEMITONES]`
-    /// (±24 semitones = ±2 octaves).  Applied after `degree_to_freq` at
-    /// trigger time:
+    /// Clamped so that `degree + pitch_offset_degrees` stays in
+    /// `[0, SCALE_DEGREES-1]`.  Stepping ±1 moves one entry in the active
+    /// scale's semitone table, so every stepped pitch stays in-scale.
+    /// Reinterpreted automatically when the scale switches (`S` key):
+    ///
     /// ```ignore
-    /// let base = degree_to_freq(node.degree, active_scale);
-    /// let freq = semitone_to_freq(base, node.pitch_offset_semitones);
+    /// let eff = (node.degree as i32 + node.pitch_offset_degrees)
+    ///               .clamp(0, SCALE_DEGREES as i32 - 1) as usize;
+    /// let freq = semitone_to_freq(degree_to_freq(eff, scale), node.fixed_semitone_offset);
     /// ```
-    pub pitch_offset_semitones: i32,
+    pub pitch_offset_degrees: i32,
+
+    /// Fixed semitone offset set by constellations (not interactive).
+    ///
+    /// Applied after the degree-based frequency so Sub-Anchors can drone
+    /// one to two octaves below the scale root (e.g., −12 semitones).
+    /// Not affected by the scroll wheel.
+    pub fixed_semitone_offset: i32,
     /// Kind-specific state.
     pub state: NodeState,
+}
+
+/// Shared cooldown + once-per-pass tracking state for `Resonator` and
+/// `SubAnchor` nodes.
+///
+/// Both kinds need identical bookkeeping; they differ only in the kind-gating
+/// behaviour that is already expressed by the `NodeKind` field on `Node`.
+#[derive(Debug, Clone)]
+pub struct StrikeableState {
+    /// Remaining cooldown in seconds (ADR-0004).
+    pub cooldown_remaining: f32,
+    /// Set of `(ripple_id, pass_number)` pairs already processed, so each
+    /// unique pass strikes at most once per node.
+    pub struck_passes: HashSet<(u64, u32)>,
+}
+
+impl StrikeableState {
+    fn new() -> Self {
+        Self {
+            cooldown_remaining: 0.0,
+            struck_passes: HashSet::new(),
+        }
+    }
 }
 
 /// Per-kind mutable state.
@@ -152,22 +185,13 @@ pub enum NodeState {
         beat_interval: f32,
         time_until_emit: f32,
     },
-    /// Resonator: set of (ripple_id, pass) pairs that have already struck this
-    /// node, plus the remaining cooldown in seconds.
+    /// Resonator: struck when any wavefront crosses, subject to cooldown.
     ///
-    /// `struck_passes`: map from `(ripple_id, pass_number)` → true so each
-    /// unique pass strikes at most once per node (ADR-0004).
-    Resonator {
-        cooldown_remaining: f32,
-        struck_passes: HashMap<(u64, u32), bool>,
-    },
-    /// Sub-Anchor: same once-per-pass tracking as a Resonator, plus a
-    /// cooldown.  Triggers only when the striking ripple's amplitude exceeds
-    /// `SUB_ANCHOR_THRESHOLD`.
-    SubAnchor {
-        cooldown_remaining: f32,
-        struck_passes: HashMap<(u64, u32), bool>,
-    },
+    /// Kind-gating: no amplitude threshold (always fires on crossing).
+    Resonator(StrikeableState),
+    /// Sub-Anchor: drone/swell triggered only when the striking ripple's
+    /// amplitude exceeds `SUB_ANCHOR_THRESHOLD`.
+    SubAnchor(StrikeableState),
 }
 
 impl Node {
@@ -184,7 +208,8 @@ impl Node {
             x,
             y,
             degree: y_to_degree(y / canvas_height.max(1.0)),
-            pitch_offset_semitones: 0,
+            pitch_offset_degrees: 0,
+            fixed_semitone_offset: 0,
             state: NodeState::Emitter {
                 beat_interval,
                 time_until_emit: 0.0, // fire on first update
@@ -202,11 +227,9 @@ impl Node {
             x,
             y,
             degree: y_to_degree(y / canvas_height.max(1.0)),
-            pitch_offset_semitones: 0,
-            state: NodeState::Resonator {
-                cooldown_remaining: 0.0,
-                struck_passes: HashMap::new(),
-            },
+            pitch_offset_degrees: 0,
+            fixed_semitone_offset: 0,
+            state: NodeState::Resonator(StrikeableState::new()),
         }
     }
 
@@ -224,41 +247,46 @@ impl Node {
             kind: NodeKind::SubAnchor,
             x,
             y,
-            // Spawn at degree SCALE_DEGREES-1 (lowest: scale root) and shift
-            // down one octave so the Sub-Anchor is below the active scale range.
+            // Spawn at degree SCALE_DEGREES-1 (lowest: scale root).
             degree: SCALE_DEGREES - 1,
-            pitch_offset_semitones: -12,
-            state: NodeState::SubAnchor {
-                cooldown_remaining: 0.0,
-                struck_passes: HashMap::new(),
-            },
+            pitch_offset_degrees: 0,
+            // -12 semitones shifts the Sub-Anchor one octave below the scale
+            // root — this is a fixed drone offset, not changed by scroll-wheel.
+            fixed_semitone_offset: -12,
+            state: NodeState::SubAnchor(StrikeableState::new()),
         }
     }
 
-    /// The assigned note frequency for this node, derived from the stored degree,
-    /// the currently active scale, and the per-node `pitch_offset_semitones`.
+    /// The assigned note frequency for this node.
     ///
-    /// For Resonators and Sub-Anchors the pitch is:
-    ///   `base_freq * 2^(pitch_offset_semitones / 12)`
+    /// Frequency is derived in two steps:
     ///
-    /// Emitters are pitchless (spec §4A) but the formula is correct for all
-    /// kinds — callers decide whether to use it.
+    /// 1. **Scale-degree lookup**: effective degree = `degree + pitch_offset_degrees`,
+    ///    clamped to `[0, SCALE_DEGREES-1]`.  Every stepped pitch stays in-scale,
+    ///    and reinterprets automatically when the active scale changes.
+    ///
+    /// 2. **Fixed semitone offset**: multiplies the in-scale frequency by
+    ///    `2^(fixed_semitone_offset/12)`.  Used by Sub-Anchors to drone one
+    ///    octave below the scale root (-12 semitones).
     ///
     /// Changing the active scale requantizes all existing nodes at trigger time.
     pub fn assigned_freq(&self, active_scale: &Scale) -> f32 {
-        let base = degree_to_freq(self.degree, active_scale);
-        semitone_to_freq(base, self.pitch_offset_semitones)
+        let eff_degree = (self.degree as i32 + self.pitch_offset_degrees)
+            .clamp(0, SCALE_DEGREES as i32 - 1) as usize;
+        let base = degree_to_freq(eff_degree, active_scale);
+        semitone_to_freq(base, self.fixed_semitone_offset)
     }
 
     /// Step this node's pitch offset up (`delta > 0`) or down (`delta < 0`)
-    /// by `delta` semitones, clamped to ±`PITCH_OFFSET_MAX_SEMITONES`.
+    /// by `delta` scale degrees, clamped so the effective degree stays in
+    /// `[0, SCALE_DEGREES-1]` relative to the node's base degree.
     ///
     /// Called from the scroll-wheel input handler.
     pub fn step_pitch_offset(&mut self, delta: i32) {
-        self.pitch_offset_semitones =
-            (self.pitch_offset_semitones + delta).clamp(
-                -PITCH_OFFSET_MAX_SEMITONES,
-                PITCH_OFFSET_MAX_SEMITONES,
+        self.pitch_offset_degrees =
+            (self.pitch_offset_degrees + delta).clamp(
+                -(self.degree as i32),
+                PITCH_OFFSET_MAX_DEGREES - self.degree as i32,
             );
     }
 
@@ -270,12 +298,7 @@ impl Node {
     /// True if this Resonator or Sub-Anchor is currently in its cooldown period.
     pub fn in_cooldown(&self) -> bool {
         match &self.state {
-            NodeState::Resonator {
-                cooldown_remaining, ..
-            }
-            | NodeState::SubAnchor {
-                cooldown_remaining, ..
-            } => *cooldown_remaining > 0.0,
+            NodeState::Resonator(s) | NodeState::SubAnchor(s) => s.cooldown_remaining > 0.0,
             _ => false,
         }
     }
@@ -495,15 +518,30 @@ impl Canvas {
         self.clear_fade_remaining = CLEAR_FADE_SECS;
     }
 
-    /// Step the pitch offset of the topmost node under `(mx, my)` by `delta`
-    /// semitones (from scroll-wheel input).
+    /// Handle scroll-wheel on the topmost node under `(mx, my)`.
+    ///
+    /// - **Resonator / Sub-Anchor**: steps the pitch offset by `delta` scale
+    ///   degrees (spec §4A: pitch stays in-scale).
+    /// - **Pulse Emitter**: adjusts the beat interval by `±BEAT_INTERVAL_STEP_SECS`
+    ///   per click, clamped to `[BEAT_INTERVAL_MIN_SECS, BEAT_INTERVAL_MAX_SECS]`
+    ///   (spec §4A: "configurable beat interval").
     ///
     /// Does nothing if no node is under the cursor.  Returns `true` if a node
     /// was found and adjusted.
     pub fn step_pitch_offset_at(&mut self, mx: f32, my: f32, delta: i32) -> bool {
         for node in self.nodes.iter_mut().rev() {
             if dist2d(node.x, node.y, mx, my) <= NODE_RADIUS {
-                node.step_pitch_offset(delta);
+                if node.kind == NodeKind::PulseEmitter {
+                    // Scroll on emitter adjusts beat interval.
+                    if let NodeState::Emitter { beat_interval, .. } = &mut node.state {
+                        let step = delta as f32 * BEAT_INTERVAL_STEP_SECS;
+                        *beat_interval = (*beat_interval - step)
+                            .clamp(BEAT_INTERVAL_MIN_SECS, BEAT_INTERVAL_MAX_SECS);
+                    }
+                } else {
+                    // Resonator or Sub-Anchor: step by scale degrees.
+                    node.step_pitch_offset(delta);
+                }
                 return true;
             }
         }
@@ -644,13 +682,8 @@ impl Canvas {
         // 2. Advance Resonator and Sub-Anchor cooldowns.
         for node in self.nodes.iter_mut() {
             match &mut node.state {
-                NodeState::Resonator {
-                    cooldown_remaining, ..
-                }
-                | NodeState::SubAnchor {
-                    cooldown_remaining, ..
-                } => {
-                    *cooldown_remaining = (*cooldown_remaining - dt).max(0.0);
+                NodeState::Resonator(s) | NodeState::SubAnchor(s) => {
+                    s.cooldown_remaining = (s.cooldown_remaining - dt).max(0.0);
                 }
                 _ => {}
             }
@@ -703,9 +736,8 @@ impl Canvas {
             for &(ni, node_id, node_kind, nx, ny) in &candidates {
                 // Once-per-pass guard: skip if this (id, pass) already struck.
                 let already = match &self.nodes[ni].state {
-                    NodeState::Resonator { struck_passes, .. }
-                    | NodeState::SubAnchor { struck_passes, .. } => {
-                        struck_passes.contains_key(&(ripple.id, ripple.pass))
+                    NodeState::Resonator(s) | NodeState::SubAnchor(s) => {
+                        s.struck_passes.contains(&(ripple.id, ripple.pass))
                     }
                     _ => true,
                 };
@@ -747,16 +779,9 @@ impl Canvas {
 
         for d in detected {
             match &mut self.nodes[d.node_idx].state {
-                NodeState::Resonator {
-                    struck_passes,
-                    cooldown_remaining,
-                }
-                | NodeState::SubAnchor {
-                    struck_passes,
-                    cooldown_remaining,
-                } => {
-                    struck_passes.insert((d.ripple_id, d.ripple_pass), true);
-                    *cooldown_remaining = RESONATOR_COOLDOWN_SECS;
+                NodeState::Resonator(s) | NodeState::SubAnchor(s) => {
+                    s.struck_passes.insert((d.ripple_id, d.ripple_pass));
+                    s.cooldown_remaining = RESONATOR_COOLDOWN_SECS;
                 }
                 _ => {}
             }
@@ -802,9 +827,8 @@ impl Canvas {
             .collect();
         for node in self.nodes.iter_mut() {
             match &mut node.state {
-                NodeState::Resonator { struck_passes, .. }
-                | NodeState::SubAnchor { struck_passes, .. } => {
-                    struck_passes.retain(|k, _| live_ids.contains(k));
+                NodeState::Resonator(s) | NodeState::SubAnchor(s) => {
+                    s.struck_passes.retain(|k| live_ids.contains(k));
                 }
                 _ => {}
             }
@@ -1372,7 +1396,7 @@ mod tests {
     }
 
     /// A Sub-Anchor spawned at the bottom has a frequency below the scale root
-    /// (pitch_offset_semitones = -12 by default).
+    /// (fixed_semitone_offset = -12 by default).
     #[test]
     fn sub_anchor_frequency_is_below_scale_root() {
         use crate::physics::scale::SCALE_D_MINOR_PENTATONIC;
@@ -1385,70 +1409,121 @@ mod tests {
         );
     }
 
-    // ── Scroll-wheel pitch offset ─────────────────────────────────────────────
+    // ── Scroll-wheel pitch offset (scale-degree based, spec §4A) ──────────────
 
-    /// Scroll up increases the pitch offset by one step.
+    /// Scroll up increases the degree offset by one step.
     #[test]
     fn scroll_wheel_step_up_increases_offset() {
         let mut node = Node::new_resonator(640.0, 360.0, 720.0);
-        assert_eq!(node.pitch_offset_semitones, 0);
+        assert_eq!(node.pitch_offset_degrees, 0);
         node.step_pitch_offset(1);
-        assert_eq!(node.pitch_offset_semitones, 1);
+        assert_eq!(node.pitch_offset_degrees, 1);
     }
 
-    /// Scroll down decreases the pitch offset.
+    /// Scroll down decreases the degree offset.
     #[test]
     fn scroll_wheel_step_down_decreases_offset() {
+        // Use a node at mid-canvas (degree ~4-5) so there's room to go down.
+        // norm_y = 360/720 = 0.5 → y_to_degree(0.5) = round(0.5 * 9) = 5 (approx).
         let mut node = Node::new_resonator(640.0, 360.0, 720.0);
-        node.step_pitch_offset(-3);
-        assert_eq!(node.pitch_offset_semitones, -3);
+        // degree ~4-5; stepping down 3 should land at degree − 3 (but bounded by 0).
+        let initial_degree = node.degree;
+        let steps = initial_degree.min(3) as i32;
+        node.step_pitch_offset(-steps);
+        assert_eq!(node.pitch_offset_degrees, -steps);
     }
 
-    /// Offset is clamped to +PITCH_OFFSET_MAX_SEMITONES when scrolling past the top.
+    /// Offset is clamped so the effective degree stays in [0, SCALE_DEGREES-1].
+    ///
+    /// For a node at degree 5, scrolling up many steps should cap the
+    /// effective degree at SCALE_DEGREES-1 = 9 (highest possible degree offset
+    /// from base = SCALE_DEGREES-1 - degree = 4).
     #[test]
     fn scroll_wheel_clamps_at_positive_max() {
+        // A resonator near mid-canvas should have degree ~4-5.
         let mut node = Node::new_resonator(640.0, 360.0, 720.0);
-        node.step_pitch_offset(PITCH_OFFSET_MAX_SEMITONES + 100); // way past the top
+        let d = node.degree;
+        node.step_pitch_offset(PITCH_OFFSET_MAX_DEGREES + 100); // way past the top
+        // Max allowed offset: SCALE_DEGREES-1 - degree (can't exceed degree 9).
+        let max_offset = PITCH_OFFSET_MAX_DEGREES - d as i32;
         assert_eq!(
-            node.pitch_offset_semitones,
-            PITCH_OFFSET_MAX_SEMITONES,
-            "positive offset must clamp to +{PITCH_OFFSET_MAX_SEMITONES}"
+            node.pitch_offset_degrees,
+            max_offset,
+            "positive offset must clamp to {max_offset} (degree {} → max degree {})",
+            d,
+            SCALE_DEGREES - 1
         );
+        // Effective degree must be SCALE_DEGREES-1 (bottom/highest index = lowest pitch).
+        let eff = (d as i32 + node.pitch_offset_degrees) as usize;
+        assert_eq!(eff, SCALE_DEGREES - 1);
     }
 
-    /// Offset is clamped to −PITCH_OFFSET_MAX_SEMITONES when scrolling past the bottom.
+    /// Offset is clamped so effective degree stays ≥ 0.
     #[test]
     fn scroll_wheel_clamps_at_negative_max() {
-        let mut node = Node::new_resonator(640.0, 360.0, 720.0);
-        node.step_pitch_offset(-(PITCH_OFFSET_MAX_SEMITONES + 100));
+        // A resonator near the bottom of the canvas will have high degree.
+        // Use a node at y=600 (near bottom) so degree is large.
+        let mut node = Node::new_resonator(640.0, 600.0, 720.0);
+        let d = node.degree;
+        node.step_pitch_offset(-(PITCH_OFFSET_MAX_DEGREES + 100));
+        // Min allowed offset: -(degree) (can't go below degree 0).
+        let min_offset = -(d as i32);
         assert_eq!(
-            node.pitch_offset_semitones,
-            -PITCH_OFFSET_MAX_SEMITONES,
-            "negative offset must clamp to -{PITCH_OFFSET_MAX_SEMITONES}"
+            node.pitch_offset_degrees,
+            min_offset,
+            "negative offset must clamp to {min_offset} (degree {d} → min degree 0)"
         );
+        let eff = (d as i32 + node.pitch_offset_degrees) as usize;
+        assert_eq!(eff, 0);
     }
 
-    /// pitch_offset_semitones shifts the assigned frequency by the expected ratio.
-    ///
-    /// +12 semitones → frequency doubles; -12 semitones → frequency halves.
+    /// Stepping pitch stays in-scale: every frequency produced by scroll steps
+    /// must be a valid scale frequency.
     #[test]
-    fn pitch_offset_shifts_assigned_freq_correctly() {
+    fn scroll_wheel_always_stays_in_scale() {
         use crate::physics::scale::SCALE_D_MINOR_PENTATONIC;
+        // A resonator at mid-canvas.
         let mut node = Node::new_resonator(640.0, 360.0, 720.0);
-        let base = node.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
+        let d = node.degree;
+        let max_up = PITCH_OFFSET_MAX_DEGREES - d as i32;
+        let max_down = -(d as i32);
 
-        node.step_pitch_offset(12); // +1 octave
-        let up = node.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
-        assert!(
-            (up / base - 2.0).abs() < 0.01,
-            "+12 semitones should double the frequency: base={base:.1}, up={up:.1}"
-        );
+        // Collect all valid scale frequencies.
+        let valid_freqs: Vec<f32> = (0..SCALE_DEGREES)
+            .map(|deg| scale::degree_to_freq(deg, &SCALE_D_MINOR_PENTATONIC))
+            .collect();
 
-        node.step_pitch_offset(-24); // back down 24 semitones = -1 octave from base
-        let down = node.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
+        // Step through every possible offset and confirm in-scale.
+        node.pitch_offset_degrees = 0;
+        for delta in max_down..=max_up {
+            node.pitch_offset_degrees = delta;
+            let f = node.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
+            assert!(
+                valid_freqs.iter().any(|&v| (f - v).abs() < 0.5),
+                "degree_offset={delta}: freq {f:.1} Hz not in D Min Pent scale"
+            );
+        }
+    }
+
+    /// After scale switch, the same degree offset reinterprets against the
+    /// new scale (spec §4A: "even after S switches scales").
+    #[test]
+    fn scroll_wheel_offset_reinterprets_on_scale_switch() {
+        use crate::physics::scale::{SCALE_C_LYDIAN, SCALE_D_MINOR_PENTATONIC};
+        let mut node = Node::new_resonator(640.0, 360.0, 720.0);
+        // Step up 2 degrees.
+        node.step_pitch_offset(2);
+        assert_eq!(node.pitch_offset_degrees, 2);
+
+        let freq_dmin = node.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
+        let freq_clyd = node.assigned_freq(&SCALE_C_LYDIAN);
+
+        // The stored degree offset is the same (2), but the frequencies differ
+        // because the scale tables have different semitone values at that degree.
         assert!(
-            (down / base - 0.5).abs() < 0.01,
-            "-12 semitones should halve the frequency: base={base:.1}, down={down:.1}"
+            (freq_dmin - freq_clyd).abs() > 1.0,
+            "degree offset 2: D Min Pent ({freq_dmin:.1} Hz) and C Lydian \
+             ({freq_clyd:.1} Hz) should give different frequencies"
         );
     }
 
@@ -1459,7 +1534,7 @@ mod tests {
         canvas.nodes.push(Node::new_resonator(300.0, 300.0, 720.0));
         let hit = canvas.step_pitch_offset_at(300.0, 300.0, 2);
         assert!(hit, "should have hit the node");
-        assert_eq!(canvas.nodes[0].pitch_offset_semitones, 2);
+        assert_eq!(canvas.nodes[0].pitch_offset_degrees, 2);
     }
 
     /// Canvas::step_pitch_offset_at returns false and changes nothing when
@@ -1470,7 +1545,98 @@ mod tests {
         canvas.nodes.push(Node::new_resonator(300.0, 300.0, 720.0));
         let hit = canvas.step_pitch_offset_at(900.0, 900.0, 2);
         assert!(!hit, "should miss when cursor is far from the node");
-        assert_eq!(canvas.nodes[0].pitch_offset_semitones, 0);
+        assert_eq!(canvas.nodes[0].pitch_offset_degrees, 0);
+    }
+
+    // ── Per-emitter beat interval (spec §4A, fix #3) ─────────────────────────
+
+    /// Scroll-wheel on a Pulse Emitter decreases its beat interval (scroll up
+    /// = faster = shorter interval).
+    #[test]
+    fn emitter_scroll_up_decreases_beat_interval() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 2.0, 720.0));
+        let initial_interval = match &canvas.nodes[0].state {
+            NodeState::Emitter { beat_interval, .. } => *beat_interval,
+            _ => panic!("expected emitter"),
+        };
+        // scroll up (delta=+1) → shorter interval.
+        canvas.step_pitch_offset_at(640.0, 360.0, 1);
+        let after = match &canvas.nodes[0].state {
+            NodeState::Emitter { beat_interval, .. } => *beat_interval,
+            _ => panic!("expected emitter"),
+        };
+        assert!(
+            after < initial_interval,
+            "scroll up should decrease beat interval: before={initial_interval}, after={after}"
+        );
+    }
+
+    /// Scroll-wheel on a Pulse Emitter increases its beat interval (scroll down
+    /// = slower = longer interval).
+    #[test]
+    fn emitter_scroll_down_increases_beat_interval() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 2.0, 720.0));
+        canvas.step_pitch_offset_at(640.0, 360.0, -1);
+        let after = match &canvas.nodes[0].state {
+            NodeState::Emitter { beat_interval, .. } => *beat_interval,
+            _ => panic!("expected emitter"),
+        };
+        assert!(
+            after > 2.0,
+            "scroll down should increase beat interval: got {after}"
+        );
+    }
+
+    /// Beat interval is clamped to BEAT_INTERVAL_MIN_SECS.
+    #[test]
+    fn emitter_beat_interval_clamped_at_min() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 2.0, 720.0));
+        // Scroll up many times → should stop at min.
+        for _ in 0..100 {
+            canvas.step_pitch_offset_at(640.0, 360.0, 1);
+        }
+        let after = match &canvas.nodes[0].state {
+            NodeState::Emitter { beat_interval, .. } => *beat_interval,
+            _ => panic!("expected emitter"),
+        };
+        assert!(
+            (after - BEAT_INTERVAL_MIN_SECS).abs() < 1e-5,
+            "beat interval should clamp at BEAT_INTERVAL_MIN_SECS={BEAT_INTERVAL_MIN_SECS}, got {after}"
+        );
+    }
+
+    /// Beat interval is clamped to BEAT_INTERVAL_MAX_SECS.
+    #[test]
+    fn emitter_beat_interval_clamped_at_max() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 2.0, 720.0));
+        // Scroll down many times → should stop at max.
+        for _ in 0..100 {
+            canvas.step_pitch_offset_at(640.0, 360.0, -1);
+        }
+        let after = match &canvas.nodes[0].state {
+            NodeState::Emitter { beat_interval, .. } => *beat_interval,
+            _ => panic!("expected emitter"),
+        };
+        assert!(
+            (after - BEAT_INTERVAL_MAX_SECS).abs() < 1e-5,
+            "beat interval should clamp at BEAT_INTERVAL_MAX_SECS={BEAT_INTERVAL_MAX_SECS}, got {after}"
+        );
+    }
+
+    /// Scroll on emitter does NOT change pitch_offset_degrees.
+    #[test]
+    fn emitter_scroll_does_not_change_pitch_offset() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 2.0, 720.0));
+        canvas.step_pitch_offset_at(640.0, 360.0, 1);
+        assert_eq!(
+            canvas.nodes[0].pitch_offset_degrees, 0,
+            "scroll on emitter must not change pitch_offset_degrees"
+        );
     }
 
     // ── Pause (Spacebar) ──────────────────────────────────────────────────────

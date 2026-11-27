@@ -46,8 +46,9 @@ pub fn start_audio_stream(mut consumer: Consumer<AudioCommand>) -> Option<Stream
                             velocity,
                             pan,
                             timbre,
+                            release_secs,
                         } => {
-                            pool.trigger(freq_hz, velocity, pan, timbre);
+                            pool.trigger(freq_hz, velocity, pan, timbre, release_secs);
                         }
                         AudioCommand::UpdateParams {
                             filter_cutoff,

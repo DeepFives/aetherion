@@ -52,11 +52,12 @@ pub struct NodeDef {
     /// interactively).  When `Some(d)` the constellation sets the degree
     /// explicitly for a specific harmonic role.
     pub degree_override: Option<usize>,
-    /// Per-node pitch offset in semitones (from scroll-wheel equivalent).
+    /// Fixed semitone offset for the node's frequency.
     ///
-    /// `0` means no offset.  Useful for Sub-Anchors that need to drone below
-    /// the scale root.
-    pub pitch_offset_semitones: i32,
+    /// Applied after the degree-based frequency lookup, so Sub-Anchors can
+    /// drone one to two octaves below the scale root (e.g., -12 semitones).
+    /// Not affected by the scroll wheel.  `0` means no additional shift.
+    pub fixed_semitone_offset: i32,
 }
 
 impl NodeDef {
@@ -68,7 +69,7 @@ impl NodeDef {
             norm_y,
             beat_interval,
             degree_override: None,
-            pitch_offset_semitones: 0,
+            fixed_semitone_offset: 0,
         }
     }
 
@@ -80,19 +81,22 @@ impl NodeDef {
             norm_y,
             beat_interval: 0.0,
             degree_override: Some(degree),
-            pitch_offset_semitones: 0,
+            fixed_semitone_offset: 0,
         }
     }
 
     /// Create a Sub-Anchor descriptor.
-    const fn sub_anchor(norm_x: f32, norm_y: f32, pitch_offset_semitones: i32) -> Self {
+    ///
+    /// `fixed_semitone_offset` shifts the Sub-Anchor's frequency below the
+    /// scale root (e.g., -12 for one octave below, -24 for two).
+    const fn sub_anchor(norm_x: f32, norm_y: f32, fixed_semitone_offset: i32) -> Self {
         Self {
             kind: NodeKind::SubAnchor,
             norm_x,
             norm_y,
             beat_interval: 0.0,
             degree_override: None,
-            pitch_offset_semitones,
+            fixed_semitone_offset,
         }
     }
 }
@@ -337,8 +341,8 @@ pub fn load_constellation(canvas: &mut Canvas, def: &ConstellationDef) {
             node.degree = d.min(crate::physics::scale::SCALE_DEGREES - 1);
         }
 
-        // Apply pitch offset.
-        node.pitch_offset_semitones = node_def.pitch_offset_semitones;
+        // Apply fixed semitone offset (e.g., Sub-Anchor drone one octave below).
+        node.fixed_semitone_offset = node_def.fixed_semitone_offset;
 
         canvas.nodes.push(node);
     }
@@ -660,7 +664,7 @@ mod tests {
         }
     }
 
-    /// Deep Trench Sub-Anchor has the correct pitch offset (-12 semitones).
+    /// Deep Trench Sub-Anchor has the correct fixed semitone offset (-12 semitones).
     #[test]
     fn deep_trench_sub_anchor_has_correct_pitch_offset() {
         let mut canvas = Canvas::new(1280.0, 720.0);
@@ -673,7 +677,7 @@ mod tests {
             .expect("Deep Trench must have a Sub-Anchor");
 
         assert_eq!(
-            anchor.pitch_offset_semitones,
+            anchor.fixed_semitone_offset,
             -12,
             "Deep Trench Sub-Anchor should drone at -12 semitones (one octave below root)"
         );

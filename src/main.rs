@@ -6,7 +6,7 @@ mod physics;
 mod state;
 mod ui;
 
-use audio::dsp::depth_pct_to_hz;
+use audio::dsp::{depth_pct_to_hz, MASTER_GAIN_DEFAULT};
 use constellation::{load_constellation, ALL_CONSTELLATIONS};
 use physics::wave_grid::{WaveGrid, COLS, ROWS};
 use physics::{
@@ -16,6 +16,7 @@ use physics::{
 use state::AudioCommand;
 use ui::hud::{
     HudState, SliderId, HUD_BG_ALPHA, HUD_PADDING, SLIDER_TRACK_HEIGHT,
+    CONSTELLATION_ROW_HINT, scale_selector_label,
 };
 
 /// Background colour: deep-space pitch black (`#04070D`) from the visual spec.
@@ -138,9 +139,10 @@ fn draw_hud(
         draw_text(label, *x, row_y, 16.0, col);
     }
 
-    // Scale selector: "< {name} >" centred in the middle band (expanded or not).
+    // Scale selector: "[S] < {name} >" centred in the middle band (expanded or not).
+    // The [S] hint tells keyboard users which key cycles the scale.
     let (sx, sy, sw, _) = hud.scale_selector_rect(screen_w, screen_h);
-    let scale_label = format!("< {scale_name} >");
+    let scale_label = scale_selector_label(scale_name);
     // Approximate centre (macroquad has no measure_text in all versions).
     let approx_w = scale_label.len() as f32 * 7.5;
     let scale_text_x = sx + (sw - approx_w) / 2.0;
@@ -190,6 +192,12 @@ fn draw_hud(
     }
 
     // ── Row 3: Constellation loader ───────────────────────────────────────────
+    // Draw the [P] keybind hint at the left of the constellation row so
+    // keyboard users can discover the Pattern shortcut.
+    {
+        let hint_y = hud.row_constellation_y(screen_h) + 5.0;
+        draw_text(CONSTELLATION_ROW_HINT, HUD_PADDING, hint_y, 13.0, HUD_DIM);
+    }
     for (i, cdef) in ALL_CONSTELLATIONS.iter().enumerate() {
         let (bx, by, bw, bh) =
             hud.constellation_button_rect(i, ALL_CONSTELLATIONS.len(), screen_w, screen_h);
@@ -234,7 +242,7 @@ async fn main() {
     let _ = producer.push(AudioCommand::UpdateParams {
         filter_cutoff: depth_pct_to_hz(0.60),
         delay_feedback: 0.35,
-        master_gain: 0.7,
+        master_gain: MASTER_GAIN_DEFAULT,
     });
 
     // ── Canvas ───────────────────────────────────────────────────────────────
@@ -406,7 +414,7 @@ async fn main() {
             let _ = producer.push(AudioCommand::UpdateParams {
                 filter_cutoff: depth_pct_to_hz(hud.depth_pct),
                 delay_feedback: hud.space_pct,
-                master_gain: 0.7,
+                master_gain: MASTER_GAIN_DEFAULT,
             });
             last_depth_pct = hud.depth_pct;
             last_space_pct = hud.space_pct;
@@ -436,7 +444,8 @@ async fn main() {
                 canvas.remove_node_at(mx, my);
             }
 
-            // Scroll wheel on a node: step pitch offset ±1 semitone per tick.
+            // Scroll wheel on a node: step pitch (Resonator/SubAnchor) or
+            // beat interval (Emitter) by ±1 step per tick.
             let (_, scroll_y) = mouse_wheel();
             if scroll_y != 0.0 {
                 let delta = if scroll_y > 0.0 { 1 } else { -1 };
@@ -456,19 +465,29 @@ async fn main() {
         // Handle strike events: push TriggerNote to audio.
         // Resonators also spawn a secondary ripple; Sub-Anchors do not.
         for strike in &strikes {
-            let (velocity, timbre) = match strike.node_kind {
-                // Sub-Anchor: low-octave drone — higher velocity, rounder timbre.
+            let (velocity, timbre, release_secs) = match strike.node_kind {
+                // Sub-Anchor: low-octave drone/swell — higher velocity, rounder
+                // timbre, and a longer release for the characteristic swell.
                 NodeKind::SubAnchor => {
-                    ((strike.amplitude * 0.9).clamp(0.3, 0.9), 0.1)
+                    (
+                        (strike.amplitude * 0.9).clamp(0.3, 0.9),
+                        0.1,
+                        audio::dsp::SUB_ANCHOR_RELEASE_SECS,
+                    )
                 }
                 // Resonator (and anything else): standard voice.
-                _ => ((strike.amplitude * 0.8).clamp(0.1, 0.9), 0.25),
+                _ => (
+                    (strike.amplitude * 0.8).clamp(0.1, 0.9),
+                    0.25,
+                    audio::dsp::RESONATOR_RELEASE_SECS,
+                ),
             };
             let cmd = AudioCommand::TriggerNote {
                 freq_hz: strike.freq_hz,
                 velocity,
                 pan: strike.pan,
                 timbre,
+                release_secs,
             };
             // ADR-0001: drop newest on full ring.
             let _ = producer.push(cmd);

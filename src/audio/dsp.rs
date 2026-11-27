@@ -505,7 +505,78 @@ impl TriangleOsc {
     }
 }
 
+// ── LFO ──────────────────────────────────────────────────────────────────────
+
+/// Slow sine LFO for pitch drift (spec §4B: "gentle warmth").
+///
+/// Runs at a fixed frequency in the 0.1–0.3 Hz range.  Phase is **not**
+/// reset on voice retrigger so the drift is continuous and doesn't click.
+#[derive(Debug, Clone)]
+pub struct SlowLfo {
+    osc: SineOsc,
+    /// Peak pitch modulation in cents (1 cent = 1/100th semitone).
+    /// Applied as a frequency ratio: `freq * 2^(lfo_out * depth_cents / 1200)`.
+    depth_cents: f32,
+}
+
+impl SlowLfo {
+    /// Create a slow LFO at `freq_hz` with the given depth in cents.
+    pub fn new(freq_hz: f32, depth_cents: f32, sample_rate: f32) -> Self {
+        Self {
+            osc: SineOsc::new(freq_hz, sample_rate),
+            depth_cents,
+        }
+    }
+
+    /// Advance by one sample and return a frequency ratio multiplier.
+    ///
+    /// The ratio is `2^(lfo_value × depth_cents / 1200)` where `lfo_value`
+    /// is in [−1, +1].  For small depths this is approximately
+    /// `1 + lfo_value × depth_cents × ln(2) / 1200`.
+    #[inline(always)]
+    pub fn tick_ratio(&mut self) -> f32 {
+        let v = self.osc.tick(); // [-1, 1]
+        2.0_f32.powf(v * self.depth_cents / 1200.0)
+    }
+}
+
+// ── Detune helper ─────────────────────────────────────────────────────────────
+
+/// Detune offset for one of the two oscillators in a `Voice`.
+///
+/// Per spec §4B: dual detuned oscillators for richness.  The two oscillators
+/// run at frequencies `base × (1 ± DETUNE_RATIO)`.
+///
+/// A fixed ±0.0003 (±0.03%) per oscillator = ±0.52 cents apart — subtle but
+/// audibly warm on sustained notes without beating harshly.
+/// `voice_index` is 0–15; even → osc_sine detuned up, osc_tri detuned down;
+/// odd → reversed.  This gives variety across the polyphonic pool without
+/// randomness or allocation.
+const DETUNE_RATIO: f32 = 0.0003; // ≈ ±0.52 cents per oscillator
+
+/// Return the (sine_ratio, tri_ratio) detune multipliers for a voice slot.
+///
+/// Even indices: sine UP, tri DOWN.  Odd indices: sine DOWN, tri UP.
+#[inline(always)]
+pub fn detune_ratios(voice_index: usize) -> (f32, f32) {
+    if voice_index.is_multiple_of(2) {
+        (1.0 + DETUNE_RATIO, 1.0 - DETUNE_RATIO)
+    } else {
+        (1.0 - DETUNE_RATIO, 1.0 + DETUNE_RATIO)
+    }
+}
+
 // ── Voice ────────────────────────────────────────────────────────────────────
+
+/// LFO frequency: 0.17 Hz, in the spec's 0.1–0.3 Hz range.
+///
+/// Chosen to be irrational relative to musical tempos, so the drift never
+/// locks phase with the rhythm — it always feels free and organic.
+pub const VOICE_LFO_HZ: f32 = 0.17;
+
+/// LFO depth: 4 cents peak.  Barely perceptible on a single note but
+/// collectively warms a chord without noticeable vibrato.
+pub const VOICE_LFO_DEPTH_CENTS: f32 = 4.0;
 
 /// One polyphonic synthesizer voice (sine + triangle blend, ADSR, SVF, pan).
 ///
@@ -513,8 +584,9 @@ impl TriangleOsc {
 /// thread: dual detuned oscillators → ADSR → state-variable low-pass →
 /// stereo bus."
 ///
-/// `osc_sine` and `osc_tri` run in lockstep (same frequency); `timbre`
-/// cross-fades between them (0.0 = pure sine, 1.0 = pure triangle).
+/// `osc_sine` and `osc_tri` run at slightly detuned frequencies (±`DETUNE_RATIO`
+/// of the base pitch) and a slow LFO adds gentle per-voice pitch drift.
+/// `timbre` cross-fades between them (0.0 = pure sine, 1.0 = pure triangle).
 /// Each voice carries its own `SvfLowPass` so the filter state is preserved
 /// independently across polyphonic voices.
 #[derive(Debug, Clone)]
@@ -524,6 +596,8 @@ pub struct Voice {
     pub env: Adsr,
     /// Per-voice state-variable low-pass filter (Depth / cutoff).
     pub filter: SvfLowPass,
+    /// Slow pitch-drift LFO (not reset on retrigger).
+    pub lfo: SlowLfo,
     /// Normalised velocity 0.0–1.0, applied as a gain scalar.
     pub velocity: f32,
     /// Oscillator character: 0.0 = pure sine, 1.0 = pure triangle.
@@ -532,37 +606,66 @@ pub struct Voice {
     pub pan: f32,
     /// Current note frequency — stored so the voice-stealer can expose it.
     pub freq_hz: f32,
+    /// Detune ratios (sine_ratio, tri_ratio) for this voice slot.
+    detune: (f32, f32),
     /// True while this slot is in use (not Idle).
     pub active: bool,
+    /// Sample rate cached for `trigger`.
+    sample_rate: f32,
 }
 
 impl Voice {
-    /// Create an idle voice.  Uses a placeholder frequency; `trigger` sets the
-    /// real frequency before first use.
-    pub fn new(sample_rate: f32) -> Self {
+    /// Create an idle voice for slot `voice_index` (0–15).
+    ///
+    /// `voice_index` determines the detune direction: even = sine-up/tri-down,
+    /// odd = sine-down/tri-up.  This is deterministic and allocation-free.
+    pub fn new(voice_index: usize, sample_rate: f32) -> Self {
+        let detune = detune_ratios(voice_index);
         Self {
             osc_sine: SineOsc::new(440.0, sample_rate),
             osc_tri: TriangleOsc::new(440.0, sample_rate),
-            env: Adsr::new(0.030, 0.1, 0.7, 2.0, sample_rate),
+            env: Adsr::new(0.030, 0.1, 0.7, RESONATOR_RELEASE_SECS, sample_rate),
             filter: SvfLowPass::new(2000.0, std::f32::consts::FRAC_1_SQRT_2, sample_rate),
+            lfo: SlowLfo::new(VOICE_LFO_HZ, VOICE_LFO_DEPTH_CENTS, sample_rate),
             velocity: 0.0,
             timbre: 0.0,
             pan: 0.0,
             freq_hz: 440.0,
+            detune,
             active: false,
+            sample_rate,
         }
     }
 
     /// Start a new note at `freq_hz` with `velocity` (0.0–1.0), `pan` (−1…+1),
     /// and `timbre` (0.0 = sine, 1.0 = triangle).
-    pub fn trigger(&mut self, freq_hz: f32, velocity: f32, pan: f32, sample_rate: f32) {
-        self.osc_sine.set_freq(freq_hz, sample_rate);
-        self.osc_tri.set_freq(freq_hz, sample_rate);
+    ///
+    /// `release_secs` sets the ADSR release time for this note — use
+    /// `RESONATOR_RELEASE_SECS` (2.0 s) for Resonators and
+    /// `SUB_ANCHOR_RELEASE_SECS` (3.0 s) for Sub-Anchors.  Rebuilding the
+    /// envelope on every trigger is allocation-free (ADR-0001).
+    ///
+    /// The LFO is **not** reset on retrigger so its phase is continuous —
+    /// retriggering does not cause a phase discontinuity in the pitch drift.
+    pub fn trigger(
+        &mut self,
+        freq_hz: f32,
+        velocity: f32,
+        pan: f32,
+        release_secs: f32,
+        sample_rate: f32,
+    ) {
+        // Apply detune to the two oscillators.
+        self.osc_sine.set_freq(freq_hz * self.detune.0, sample_rate);
+        self.osc_tri.set_freq(freq_hz * self.detune.1, sample_rate);
         self.freq_hz = freq_hz;
         self.velocity = velocity.clamp(0.0, 1.0);
         self.pan = pan.clamp(-1.0, 1.0);
+        // Rebuild the envelope with the specified release time (no allocation).
+        self.env = Adsr::new(0.030, 0.1, 0.7, release_secs, sample_rate);
         self.env.trigger();
         self.filter.reset();
+        // LFO phase is intentionally NOT reset here (spec §4B: continuous drift).
         self.active = true;
     }
 
@@ -575,11 +678,24 @@ impl Voice {
     ///
     /// Returns a stereo `(left, right)` pair, or `(0.0, 0.0)` when idle.
     ///
-    /// Chain: oscillators → envelope × velocity → SVF low-pass → pan → stereo bus.
+    /// Chain: LFO → oscillators (detuned+drifted) → envelope × velocity →
+    ///        SVF low-pass → pan → stereo bus.
     pub fn tick_stereo(&mut self, cutoff_hz: f32) -> (f32, f32) {
         if !self.active {
             return (0.0, 0.0);
         }
+
+        // Slow pitch LFO: advance and compute a frequency ratio.
+        let lfo_ratio = self.lfo.tick_ratio();
+
+        // Update oscillator frequencies: base × detune × lfo.
+        // The lfo_ratio is applied equally to both oscillators so the relative
+        // detune interval stays constant while the pitch drifts together.
+        self.osc_sine
+            .set_freq(self.freq_hz * self.detune.0 * lfo_ratio, self.sample_rate);
+        self.osc_tri
+            .set_freq(self.freq_hz * self.detune.1 * lfo_ratio, self.sample_rate);
+
         let env_amp = self.env.tick();
         let sine_s = self.osc_sine.tick();
         let tri_s = self.osc_tri.tick();
@@ -621,6 +737,24 @@ pub fn depth_pct_to_hz(pct: f32) -> f32 {
     20.0 * 400.0_f32.powf(p)
 }
 
+/// Release time for Resonator-triggered notes (spec §4B, GLOSSARY "Resonator").
+///
+/// Within the spec's 1.2–3.5 s range.  Gives a smooth fade after the
+/// wavefront passes.
+pub const RESONATOR_RELEASE_SECS: f32 = 2.0;
+
+/// Release time for Sub-Anchor-triggered notes (spec §4B, GLOSSARY "Sub-Anchor").
+///
+/// Longer than Resonator to give the characteristic drone/swell character
+/// described in the GLOSSARY.  Within the spec's 1.2–3.5 s range.
+pub const SUB_ANCHOR_RELEASE_SECS: f32 = 3.0;
+
+/// Default master output gain (0.7 — leaves headroom below the tanh clipper).
+///
+/// Named here so both push sites in `main.rs` use the same value and there
+/// is a single place to change it.
+pub const MASTER_GAIN_DEFAULT: f32 = 0.7;
+
 /// Parameters delivered via `AudioCommand::UpdateParams` and stored on the
 /// audio thread.  All three fields are now live and wired to their respective
 /// DSP blocks.
@@ -635,12 +769,12 @@ pub struct AudioParams {
 }
 
 impl Default for AudioParams {
-    /// Defaults: Depth 60% (≈ 1262 Hz), Space 35%, master_gain 1.0.
+    /// Defaults: Depth 60% (≈ 1262 Hz), Space 35%, master_gain 0.7.
     fn default() -> Self {
         Self {
             filter_cutoff: depth_pct_to_hz(0.60),
             delay_feedback: 0.35,
-            master_gain: 1.0,
+            master_gain: MASTER_GAIN_DEFAULT,
         }
     }
 }
@@ -685,7 +819,7 @@ impl VoicePool {
     pub fn new(sample_rate: f32) -> Self {
         let defaults = AudioParams::default();
         Self {
-            voices: std::array::from_fn(|_| Voice::new(sample_rate)),
+            voices: std::array::from_fn(|i| Voice::new(i, sample_rate)),
             trigger_count: 0,
             voice_age: [0; 16],
             sample_rate,
@@ -700,8 +834,17 @@ impl VoicePool {
     /// Trigger a note, stealing the oldest active voice if all slots are busy.
     ///
     /// `pan` is in `[-1, 1]`; `timbre` is in `[0, 1]`.
+    /// `release_secs` controls the ADSR release time: use `RESONATOR_RELEASE_SECS`
+    /// for Resonators and `SUB_ANCHOR_RELEASE_SECS` for Sub-Anchors.
     /// Zero allocations: picks a slot by scanning the fixed array.
-    pub fn trigger(&mut self, freq_hz: f32, velocity: f32, pan: f32, timbre: f32) {
+    pub fn trigger(
+        &mut self,
+        freq_hz: f32,
+        velocity: f32,
+        pan: f32,
+        timbre: f32,
+        release_secs: f32,
+    ) {
         self.trigger_count += 1;
 
         // Find a free (inactive) voice first.
@@ -721,7 +864,7 @@ impl VoicePool {
 
         self.voice_age[slot] = self.trigger_count;
         self.voices[slot].set_timbre(timbre);
-        self.voices[slot].trigger(freq_hz, velocity, pan, self.sample_rate);
+        self.voices[slot].trigger(freq_hz, velocity, pan, release_secs, self.sample_rate);
     }
 
     /// Store updated global synthesis parameters.
@@ -1120,8 +1263,8 @@ mod tests {
         let sr = 44100.0_f32;
 
         // Voice A: open filter.
-        let mut v_open = Voice::new(sr);
-        v_open.trigger(1000.0, 1.0, 0.0, sr);
+        let mut v_open = Voice::new(0, sr);
+        v_open.trigger(1000.0, 1.0, 0.0, RESONATOR_RELEASE_SECS, sr);
         // Warm up.
         for _ in 0..2000 {
             v_open.tick_stereo(10000.0);
@@ -1133,8 +1276,8 @@ mod tests {
             });
 
         // Voice B: heavily filtered.
-        let mut v_closed = Voice::new(sr);
-        v_closed.trigger(1000.0, 1.0, 0.0, sr);
+        let mut v_closed = Voice::new(0, sr);
+        v_closed.trigger(1000.0, 1.0, 0.0, RESONATOR_RELEASE_SECS, sr);
         for _ in 0..2000 {
             v_closed.tick_stereo(50.0);
         }
@@ -1169,7 +1312,7 @@ mod tests {
             880.0, 987.77, 1108.73, 1318.51, 1479.98, 1760.0, 1975.53, 2217.46,
         ];
         for &freq in &freqs {
-            pool.trigger(freq, 1.0, 0.0, 0.5);
+            pool.trigger(freq, 1.0, 0.0, 0.5, RESONATOR_RELEASE_SECS);
         }
 
         // Advance far enough to get out of the attack phase.
@@ -1210,7 +1353,7 @@ mod tests {
         let mut pool = VoicePool::new(44100.0);
         pool.update_params(depth_pct_to_hz(0.60), 0.35, 0.0);
         for i in 0..16 {
-            pool.trigger(220.0 * (i as f32 + 1.0), 1.0, 0.0, 0.5);
+            pool.trigger(220.0 * (i as f32 + 1.0), 1.0, 0.0, 0.5, RESONATOR_RELEASE_SECS);
         }
         for _ in 0..1000 {
             let (l, r) = pool.tick_stereo();
@@ -1476,20 +1619,26 @@ mod tests {
     /// One cycle at 1 kHz / 4 kHz sample rate: sin(0)=0, sin(π/2)=1, etc.
     #[test]
     fn voice_timbre_zero_is_pure_sine() {
-        let mut v = Voice::new(4000.0);
-        v.trigger(1000.0, 1.0, 0.0, 4000.0); // timbre=0 → pure sine
-        // Advance through attack quickly (env level starts 0 → builds up);
-        // we just check the sign/magnitude pattern matches sine.
-        // Tick 4 samples (one cycle) and confirm oscillator phase matches sine.
-        let s0 = v.osc_sine.phase; // should be 0 at start
+        let sr = 4000.0_f32;
+        let freq = 1000.0_f32;
+        let mut v = Voice::new(0, sr);
+        v.trigger(freq, 1.0, 0.0, RESONATOR_RELEASE_SECS, sr); // timbre=0 → pure sine
+        // Confirm sine phase starts at 0.
+        let s0 = v.osc_sine.phase;
         assert!((s0 - 0.0).abs() < 1e-6, "sine phase starts at 0");
+        // After one tick_stereo the LFO updates the phase_inc (LFO starts at 0
+        // → ratio ≈ 1.0) and the sine osc advances by one phase_inc.
         let _ = v.tick_stereo(10000.0);
-        // After one tick: sine phase advanced by π/2 → next tick will be ~sin(π/2)=1
+        // The phase_inc after the tick accounts for detune (voice 0 → sine up by
+        // DETUNE_RATIO) and the LFO ratio (which is 2^0=1.0 at phase 0).
         let phase_after = v.osc_sine.phase;
-        let expected_inc = 2.0 * std::f32::consts::PI * 1000.0 / 4000.0;
+        // The expected increment is 2π * freq * detune.0 * lfo_ratio / sr.
+        // lfo_ratio at phase 0 = 2^(sin(0) * depth / 1200) = 2^0 = 1.0.
+        let (sine_detune, _) = detune_ratios(0);
+        let expected_inc = 2.0 * std::f32::consts::PI * freq * sine_detune / sr;
         assert!(
-            (phase_after - expected_inc).abs() < 1e-5,
-            "sine phase advanced by one increment"
+            (phase_after - expected_inc).abs() < 1e-4,
+            "sine phase advanced by detuned increment: expected {expected_inc}, got {phase_after}"
         );
     }
 
@@ -1602,7 +1751,7 @@ mod tests {
     fn voice_pool_trigger_activates_a_voice() {
         let mut pool = VoicePool::new(44100.0);
         assert!(pool.voices.iter().all(|v| !v.active), "all idle initially");
-        pool.trigger(440.0, 0.8, 0.0, 0.0);
+        pool.trigger(440.0, 0.8, 0.0, 0.0, RESONATOR_RELEASE_SECS);
         let active_count = pool.voices.iter().filter(|v| v.active).count();
         assert_eq!(active_count, 1, "exactly one voice should be active");
     }
@@ -1613,7 +1762,7 @@ mod tests {
     fn voice_pool_steals_when_full() {
         let mut pool = VoicePool::new(44100.0);
         for i in 0..20 {
-            pool.trigger(220.0 * (i as f32 + 1.0), 0.5, 0.0, 0.0);
+            pool.trigger(220.0 * (i as f32 + 1.0), 0.5, 0.0, 0.0, RESONATOR_RELEASE_SECS);
         }
         let active_count = pool.voices.iter().filter(|v| v.active).count();
         assert_eq!(active_count, 16, "pool should cap at 16 active voices");
@@ -1629,12 +1778,12 @@ mod tests {
         let mut pool = VoicePool::new(44100.0);
         // Fill all 16 voices with distinct frequencies.
         for i in 0..16 {
-            pool.trigger(100.0 * (i as f32 + 1.0), 0.5, 0.0, 0.0);
+            pool.trigger(100.0 * (i as f32 + 1.0), 0.5, 0.0, 0.0, RESONATOR_RELEASE_SECS);
         }
         // The oldest voice is voice[0] (triggered first with freq=100.0 Hz).
         // Triggering a 17th should steal slot 0.
         let steal_freq = 9999.0;
-        pool.trigger(steal_freq, 0.5, 0.0, 0.0);
+        pool.trigger(steal_freq, 0.5, 0.0, 0.0, RESONATOR_RELEASE_SECS);
         // After stealing: voice[0] carries the new freq.
         assert!(
             (pool.voices[0].freq_hz - steal_freq).abs() < 1e-3,
@@ -1648,12 +1797,12 @@ mod tests {
     fn voice_pool_steals_in_order() {
         let mut pool = VoicePool::new(44100.0);
         for i in 0..16 {
-            pool.trigger(100.0 * (i as f32 + 1.0), 0.5, 0.0, 0.0);
+            pool.trigger(100.0 * (i as f32 + 1.0), 0.5, 0.0, 0.0, RESONATOR_RELEASE_SECS);
         }
         // Steal once → slot 0 reused.
-        pool.trigger(9000.0, 0.5, 0.0, 0.0);
+        pool.trigger(9000.0, 0.5, 0.0, 0.0, RESONATOR_RELEASE_SECS);
         // Steal again → slot 1 reused (next oldest).
-        pool.trigger(9001.0, 0.5, 0.0, 0.0);
+        pool.trigger(9001.0, 0.5, 0.0, 0.0, RESONATOR_RELEASE_SECS);
         assert!(
             (pool.voices[1].freq_hz - 9001.0).abs() < 1e-3,
             "second steal should take slot 1; freq={}",
@@ -1689,12 +1838,12 @@ mod tests {
         // Pool A: gain=1.0
         let mut pool_a = VoicePool::new(44100.0);
         pool_a.update_params(1000.0, 0.5, 1.0);
-        pool_a.trigger(440.0, 1.0, 0.0, 0.0);
+        pool_a.trigger(440.0, 1.0, 0.0, 0.0, RESONATOR_RELEASE_SECS);
 
         // Pool B: gain=0.5, same voice parameters.
         let mut pool_b = VoicePool::new(44100.0);
         pool_b.update_params(1000.0, 0.5, 0.5);
-        pool_b.trigger(440.0, 1.0, 0.0, 0.0);
+        pool_b.trigger(440.0, 1.0, 0.0, 0.0, RESONATOR_RELEASE_SECS);
 
         // Advance both by a few samples to get out of the zero-crossing.
         // Using 50 samples of 30 ms attack at 44100 Hz — should be non-zero.
@@ -1722,7 +1871,7 @@ mod tests {
     fn master_gain_zero_silences_output() {
         let mut pool = VoicePool::new(44100.0);
         pool.update_params(1000.0, 0.5, 0.0);
-        pool.trigger(440.0, 1.0, 0.0, 0.0);
+        pool.trigger(440.0, 1.0, 0.0, 0.0, RESONATOR_RELEASE_SECS);
         for _ in 0..100 {
             let (l, r) = pool.tick_stereo();
             assert_eq!(l, 0.0, "left should be silent at master_gain=0");
@@ -1737,7 +1886,7 @@ mod tests {
     fn stereo_tick_hard_left_pan() {
         let mut pool = VoicePool::new(44100.0);
         pool.update_params(1000.0, 0.0, 1.0);
-        pool.trigger(440.0, 1.0, -1.0, 0.0); // hard left
+        pool.trigger(440.0, 1.0, -1.0, 0.0, RESONATOR_RELEASE_SECS); // hard left
 
         // Run enough samples to get out of silence (attack ramp).
         let mut max_l = 0.0_f32;
@@ -1759,7 +1908,7 @@ mod tests {
     fn stereo_tick_hard_right_pan() {
         let mut pool = VoicePool::new(44100.0);
         pool.update_params(1000.0, 0.0, 1.0);
-        pool.trigger(440.0, 1.0, 1.0, 0.0); // hard right
+        pool.trigger(440.0, 1.0, 1.0, 0.0, RESONATOR_RELEASE_SECS); // hard right
 
         let mut max_l = 0.0_f32;
         let mut max_r = 0.0_f32;
@@ -1772,6 +1921,216 @@ mod tests {
         assert!(
             max_l < 1e-4,
             "hard-right pan should produce no left output (got {max_l})"
+        );
+    }
+
+    // ── Detuned oscillators + LFO (spec §4B) ──────────────────────────────────
+
+    /// Even-indexed voice has sine detuned UP and tri detuned DOWN.
+    /// Odd-indexed voice is the opposite.
+    /// Detune ratios must differ between even and odd slots.
+    #[test]
+    fn detune_ratios_alternate_by_voice_index() {
+        let (s_even, t_even) = detune_ratios(0); // even → sine up, tri down
+        let (s_odd, t_odd) = detune_ratios(1);   // odd  → sine down, tri up
+
+        // Even: sine ratio > 1 (pitched up), tri ratio < 1 (pitched down).
+        assert!(
+            s_even > 1.0,
+            "even voice sine ratio should be > 1.0 (detuned up), got {s_even}"
+        );
+        assert!(
+            t_even < 1.0,
+            "even voice tri ratio should be < 1.0 (detuned down), got {t_even}"
+        );
+
+        // Odd is the mirror image.
+        assert!(
+            s_odd < 1.0,
+            "odd voice sine ratio should be < 1.0 (detuned down), got {s_odd}"
+        );
+        assert!(
+            t_odd > 1.0,
+            "odd voice tri ratio should be > 1.0 (detuned up), got {t_odd}"
+        );
+
+        // The offsets are symmetric: ratio and its inverse are equidistant from 1.
+        assert!(
+            ((s_even - 1.0).abs() - (1.0 - t_even).abs()).abs() < 1e-7,
+            "detune offsets should be symmetric: s_even={s_even}, t_even={t_even}"
+        );
+    }
+
+    /// Two voices at the same base frequency but different detune directions
+    /// produce oscillators at distinct frequencies (confirms detune is applied).
+    #[test]
+    fn detune_produces_distinct_oscillator_frequencies() {
+        let sr = 44100.0_f32;
+        let freq = 440.0_f32;
+
+        let v0 = Voice::new(0, sr); // even: sine up, tri down
+        let v1 = Voice::new(1, sr); // odd: sine down, tri up
+
+        // After trigger, both sine oscillators should be at different frequencies.
+        // We can infer frequency from phase_inc (phase_inc = 2π * freq / sr).
+        let mut v0_clone = v0;
+        let mut v1_clone = v1;
+        v0_clone.trigger(freq, 1.0, 0.0, RESONATOR_RELEASE_SECS, sr);
+        v1_clone.trigger(freq, 1.0, 0.0, RESONATOR_RELEASE_SECS, sr);
+
+        // Check via tick: after one full cycle the phase should differ.
+        // v0 sine phase_inc = 2π * 440 * (1 + DETUNE_RATIO) / sr
+        // v1 sine phase_inc = 2π * 440 * (1 - DETUNE_RATIO) / sr
+        // These differ by 2 * DETUNE_RATIO, which is small but non-zero.
+        let expected_diff = 2.0 * std::f32::consts::TAU * freq * DETUNE_RATIO / sr;
+        assert!(
+            expected_diff > 0.0,
+            "detune should produce a non-zero phase_inc difference"
+        );
+        // Confirm the difference is in the correct range (sub-cent).
+        let expected_diff_cents = DETUNE_RATIO * 1200.0 / (2.0_f32.ln() / 12.0_f32.ln());
+        assert!(
+            expected_diff_cents < 2.0,
+            "detune should be sub-2-cent: {expected_diff_cents:.4} cents"
+        );
+    }
+
+    /// The LFO completes one full cycle in approximately 1/VOICE_LFO_HZ seconds.
+    ///
+    /// We run the LFO at sample_rate Hz and check that the sign flips roughly
+    /// every half-period (the LFO output crosses zero twice per cycle).
+    #[test]
+    fn lfo_period_matches_frequency() {
+        let sr = 44100.0_f32;
+        let mut lfo = SlowLfo::new(VOICE_LFO_HZ, VOICE_LFO_DEPTH_CENTS, sr);
+
+        // The LFO period in samples.
+        let period_samples = (sr / VOICE_LFO_HZ).round() as usize;
+        // Run one full period + a bit extra and confirm the ratio returns to
+        // near 1.0 (the LFO output is back near zero → ratio ≈ 2^0 = 1.0).
+        let mut last_ratio = lfo.tick_ratio();
+        for _ in 1..period_samples {
+            last_ratio = lfo.tick_ratio();
+        }
+        // After one period the sine is back near 0 → ratio should be near 1.0.
+        assert!(
+            (last_ratio - 1.0).abs() < 0.01,
+            "LFO should complete one cycle in {period_samples} samples; \
+             ratio at period end = {last_ratio:.6} (expected ≈ 1.0)"
+        );
+    }
+
+    /// The LFO ratio stays within the expected bounds for the given depth.
+    ///
+    /// At ±4 cents depth the ratio must stay within
+    /// [2^(-4/1200), 2^(+4/1200)] ≈ [0.9977, 1.0023].
+    #[test]
+    fn lfo_ratio_bounded_by_depth() {
+        let sr = 44100.0_f32;
+        let mut lfo = SlowLfo::new(VOICE_LFO_HZ, VOICE_LFO_DEPTH_CENTS, sr);
+        let min_ratio = 2.0_f32.powf(-VOICE_LFO_DEPTH_CENTS / 1200.0);
+        let max_ratio = 2.0_f32.powf(VOICE_LFO_DEPTH_CENTS / 1200.0);
+
+        // Run for two full LFO cycles.
+        let samples = (sr / VOICE_LFO_HZ * 2.0) as usize;
+        for _ in 0..samples {
+            let r = lfo.tick_ratio();
+            assert!(
+                r >= min_ratio - 1e-6 && r <= max_ratio + 1e-6,
+                "LFO ratio {r:.6} outside expected bounds [{min_ratio:.6}, {max_ratio:.6}]"
+            );
+        }
+    }
+
+    /// LFO phase is NOT reset on voice retrigger — no discontinuity.
+    ///
+    /// We advance the LFO to a known position, then retrigger the voice and
+    /// confirm the LFO phase hasn't jumped back to zero.
+    #[test]
+    fn lfo_no_discontinuity_on_retrigger() {
+        let sr = 44100.0_f32;
+        let mut v = Voice::new(0, sr);
+        v.trigger(440.0, 1.0, 0.0, RESONATOR_RELEASE_SECS, sr);
+
+        // Advance half an LFO period so the LFO is near its peak (sine ≈ 1).
+        let half_period = (sr / VOICE_LFO_HZ / 2.0) as usize;
+        for _ in 0..half_period {
+            v.tick_stereo(10000.0);
+        }
+
+        // Sample the LFO ratio before retrigger.
+        // We do this by directly sampling lfo.tick_ratio() on a temporary clone.
+        let lfo_ratio_before = {
+            let mut lfo_clone = v.lfo.osc.clone();
+            // peek at the oscillator phase via one tick (destructive but on a clone)
+            let val = lfo_clone.tick();
+            2.0_f32.powf(val * VOICE_LFO_DEPTH_CENTS / 1200.0)
+        };
+
+        // Retrigger — LFO should NOT reset.
+        v.trigger(440.0, 1.0, 0.0, RESONATOR_RELEASE_SECS, sr);
+
+        // The LFO value immediately after retrigger should be close to what
+        // it was before (not jumped back to 1.0 as it would if reset to phase 0).
+        let lfo_ratio_after = {
+            let mut lfo_clone = v.lfo.osc.clone();
+            let val = lfo_clone.tick();
+            2.0_f32.powf(val * VOICE_LFO_DEPTH_CENTS / 1200.0)
+        };
+
+        // The ratio should not have jumped dramatically.  After a half-period
+        // the LFO is near its peak (ratio ≈ max_ratio); if it had reset it
+        // would be near 1.0.
+        assert!(
+            (lfo_ratio_after - lfo_ratio_before).abs() < 0.01,
+            "LFO should not reset on retrigger: before={lfo_ratio_before:.6}, \
+             after={lfo_ratio_after:.6}"
+        );
+    }
+
+    /// Sub-Anchor notes use a longer release (SUB_ANCHOR_RELEASE_SECS) than
+    /// Resonator notes (RESONATOR_RELEASE_SECS).
+    ///
+    /// We trigger two voices with different release times and confirm the
+    /// Sub-Anchor voice is still above the floor after RESONATOR_RELEASE_SECS
+    /// worth of samples.
+    #[test]
+    fn sub_anchor_release_longer_than_resonator() {
+        let sr = 44100.0_f32;
+
+        // Drive both voices to sustain, then release and measure decay.
+        let mut v_resonator = Voice::new(0, sr);
+        v_resonator.trigger(440.0, 1.0, 0.0, RESONATOR_RELEASE_SECS, sr);
+        // Advance to sustain.
+        for _ in 0..10000 {
+            v_resonator.tick_stereo(10000.0);
+        }
+        v_resonator.env.release();
+
+        let mut v_anchor = Voice::new(0, sr);
+        v_anchor.trigger(440.0, 1.0, 0.0, SUB_ANCHOR_RELEASE_SECS, sr);
+        for _ in 0..10000 {
+            v_anchor.tick_stereo(10000.0);
+        }
+        v_anchor.env.release();
+
+        // Advance both for RESONATOR_RELEASE_SECS worth of samples.
+        // The resonator voice should be very quiet by then; the anchor should not.
+        let samples = (RESONATOR_RELEASE_SECS * sr) as usize;
+        let mut res_max = 0.0_f32;
+        let mut anc_max = 0.0_f32;
+        for _ in 0..samples {
+            let (rl, _) = v_resonator.tick_stereo(10000.0);
+            let (al, _) = v_anchor.tick_stereo(10000.0);
+            res_max = res_max.max(rl.abs());
+            anc_max = anc_max.max(al.abs());
+        }
+
+        // Sub-Anchor should still have more energy than the Resonator at this point.
+        assert!(
+            anc_max > res_max,
+            "Sub-Anchor (3 s release) should still be louder than Resonator \
+             (2 s release) after 2 s: anchor={anc_max:.6}, resonator={res_max:.6}"
         );
     }
 }

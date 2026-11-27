@@ -13,18 +13,19 @@
 //!
 //! ### Seam with ticket #6 (per-node pitch offset)
 //!
-//! Ticket #6 adds a scroll-wheel pitch offset in semitones per node.  That
-//! offset is not stored here; it lives on the node struct itself.  The public
-//! API is designed to leave room:
+//! The scroll-wheel offset is not stored here; it lives on the node struct
+//! itself as `pitch_offset_degrees` (in scale degrees, clamped so the
+//! effective degree stays in `[0, SCALE_DEGREES-1]`).  Sub-Anchors may
+//! additionally carry `fixed_semitone_offset` (e.g. −12 to drone one octave
+//! below the scale root), which is applied after the degree lookup:
 //!
 //! ```ignore
-//! // ticket #6 will call:
-//! let base_freq  = degree_to_freq(node.degree, active_scale);
-//! let final_freq = semitone_to_freq(base_freq, node.pitch_offset_semitones);
+//! // actual implementation (Node::assigned_freq):
+//! let eff_degree  = (node.degree as i32 + node.pitch_offset_degrees)
+//!                       .clamp(0, SCALE_DEGREES as i32 - 1) as usize;
+//! let base_freq   = degree_to_freq(eff_degree, active_scale);
+//! let final_freq  = semitone_to_freq(base_freq, node.fixed_semitone_offset);
 //! ```
-//!
-//! This ticket already exports both primitives; ticket #6 only needs to add
-//! the field and wire the final `semitone_to_freq` call.
 
 // ── Scale definitions ─────────────────────────────────────────────────────────
 
