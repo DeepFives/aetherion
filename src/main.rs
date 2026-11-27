@@ -1,8 +1,10 @@
 use macroquad::prelude::*;
 
 mod audio;
+mod physics;
 mod state;
 
+use physics::{Canvas, NodeKind, EMITTER_HUE, NODE_RADIUS, RESONATOR_HUE};
 use state::AudioCommand;
 
 /// Background colour: deep-space pitch black (`#04070D`) from the visual spec.
@@ -22,57 +24,195 @@ pub fn window_conf() -> Conf {
     }
 }
 
+/// Render an HSV colour as a macroquad `Color`.
+///
+/// `h` ∈ [0,1], `s` ∈ [0,1], `v` ∈ [0,1].
+fn hsv_to_color(h: f32, s: f32, v: f32, a: f32) -> Color {
+    let h6 = h * 6.0;
+    let i = h6.floor() as i32 % 6;
+    let f = h6 - h6.floor();
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - s * f);
+    let t = v * (1.0 - s * (1.0 - f));
+    let (r, g, b) = match i {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    Color::new(r, g, b, a)
+}
+
+/// Seed the canvas with the "Orbital Sonar" starter pattern:
+/// one slow Pulse Emitter at the centre, surrounded by a ring of 6 Resonators.
+///
+/// Per the ticket: "one slow emitter in a ring of resonators plays itself".
+fn seed_orbital_sonar(canvas: &mut Canvas) {
+    let cx = canvas.width * 0.5;
+    let cy = canvas.height * 0.5;
+
+    // Central emitter — 2.5 s beat interval (within spec's 1.5–4.0 s range).
+    canvas
+        .nodes
+        .push(physics::Node::new_emitter(cx, cy, 2.5));
+
+    // Six resonators arranged in a circle of radius 160 px around the emitter.
+    // The radius is chosen so the emitter's first ripple reaches them at
+    // ~160/480 ≈ 0.33 s, well before the next beat.
+    let ring_radius = 160.0_f32;
+    let n_resonators = 6usize;
+    for i in 0..n_resonators {
+        let angle = i as f32 * std::f32::consts::TAU / n_resonators as f32;
+        let x = cx + ring_radius * angle.cos();
+        let y = cy + ring_radius * angle.sin();
+        canvas.nodes.push(physics::Node::new_resonator(x, y));
+    }
+}
+
 #[macroquad::main(window_conf)]
 async fn main() {
     // ── Ring buffer: main → audio (capacity 64 commands) ──────────────────
     // ADR-0001: single rtrb SPSC buffer; full ring drops newest (producer
     // returns Err on push to a full buffer — we simply discard it).
     let (producer, consumer) = rtrb::RingBuffer::<AudioCommand>::new(64);
-
-    // Wrap in a Cell so the closure below can mutate it without a Mutex.
-    // Producer is used only on the main thread; no cross-thread sharing.
     let mut producer = producer;
 
     // ── Audio stream ────────────────────────────────────────────────────────
-    // Keep the stream alive for the duration of the program.
-    // Returns None on headless systems; audio is then silently absent.
     let _stream = audio::start_audio_stream(consumer);
 
     // Push initial parameters so the audio thread has them from the first frame.
-    // These match the HUD defaults from the GLOSSARY (Depth 60% ≈ 2000 Hz,
-    // Space 35% feedback, master gain 1.0).
     let _ = producer.push(AudioCommand::UpdateParams {
         filter_cutoff: 2000.0,
         delay_feedback: 0.35,
-        master_gain: 1.0,
+        master_gain: 0.7,
     });
 
-    // ── A major chord: A4, C#5, E5 ─────────────────────────────────────────
-    // Frequencies and pan positions (left → centre → right) so panning is
-    // audible: root left, third centre, fifth right.
-    const CHORD: &[(f32, f32)] = &[
-        (440.0, -0.6),   // A4  — left
-        (554.37, 0.0),   // C#5 — centre
-        (659.25, 0.6),   // E5  — right
-    ];
+    // ── Canvas ───────────────────────────────────────────────────────────────
+    let mut canvas = Canvas::new(screen_width(), screen_height());
+
+    // Seed the demo arrangement.
+    seed_orbital_sonar(&mut canvas);
+
+    // Track whether a drag was initiated so we don't spawn on mouse release.
+    let mut drag_active = false;
 
     loop {
+        let dt = get_frame_time().min(0.05); // cap dt to avoid spiral-of-death
+
+        // Keep canvas dimensions in sync with window (supports resizing).
+        canvas.width = screen_width();
+        canvas.height = screen_height();
+
         // ── Input ──────────────────────────────────────────────────────────
-        if is_key_pressed(KeyCode::Space) {
-            for &(freq_hz, pan) in CHORD {
-                let cmd = AudioCommand::TriggerNote {
-                    freq_hz,
-                    velocity: 0.6,
-                    pan,
-                    timbre: 0.3, // slight triangle blend for warmth
-                };
-                // ADR-0001: drop newest on full ring (ignore Err).
-                let _ = producer.push(cmd);
+
+        // Key 1 / Key 2: change active node kind.
+        if is_key_pressed(KeyCode::Key1) {
+            canvas.active_kind = NodeKind::PulseEmitter;
+        }
+        if is_key_pressed(KeyCode::Key2) {
+            canvas.active_kind = NodeKind::Resonator;
+        }
+
+        let (mx, my) = mouse_position();
+
+        // Left-click / drag.
+        if is_mouse_button_pressed(MouseButton::Left) {
+            drag_active = canvas.begin_drag(mx, my);
+            if !drag_active {
+                canvas.spawn_node(mx, my);
             }
+        }
+        if is_mouse_button_down(MouseButton::Left) && drag_active {
+            canvas.update_drag(mx, my);
+        }
+        if is_mouse_button_released(MouseButton::Left) {
+            canvas.end_drag();
+            drag_active = false;
+        }
+
+        // Right-click: remove node.
+        if is_mouse_button_pressed(MouseButton::Right) {
+            canvas.remove_node_at(mx, my);
+        }
+
+        // ── Physics update ─────────────────────────────────────────────────
+        let strikes = canvas.update(dt);
+
+        // Handle strike events: push TriggerNote to audio; spawn secondary ripples.
+        for strike in &strikes {
+            let cmd = AudioCommand::TriggerNote {
+                freq_hz: strike.freq_hz,
+                // Velocity from ripple amplitude (clamped to a musical range).
+                velocity: (strike.amplitude * 0.8).clamp(0.1, 0.9),
+                pan: strike.pan,
+                timbre: 0.25, // slight triangle warmth
+            };
+            // ADR-0001: drop newest on full ring.
+            let _ = producer.push(cmd);
+
+            // Spawn the secondary ripple from the struck resonator's position.
+            canvas.spawn_secondary_ripple(strike.node_x, strike.node_y);
         }
 
         // ── Render ─────────────────────────────────────────────────────────
         clear_background(BACKGROUND);
+
+        // Draw ripples: expanding rings with hue-tinted, amplitude-modulated alpha.
+        for ripple in &canvas.ripples {
+            let alpha = (ripple.amplitude * 0.6).clamp(0.0, 0.6);
+            let hue = ripple.hue;
+            let col = hsv_to_color(hue, 0.7, 0.9, alpha);
+            draw_circle_lines(
+                ripple.origin_x,
+                ripple.origin_y,
+                ripple.radius,
+                1.5,
+                col,
+            );
+        }
+
+        // Draw nodes on top of ripples.
+        for node in &canvas.nodes {
+            let (hue, saturation) = match node.kind {
+                NodeKind::PulseEmitter => (EMITTER_HUE, 0.85_f32),
+                NodeKind::Resonator => {
+                    if node.in_cooldown() {
+                        // Briefly brightened when cooldown is active.
+                        (RESONATOR_HUE, 1.0_f32)
+                    } else {
+                        (RESONATOR_HUE, 0.75_f32)
+                    }
+                }
+            };
+            let fill = hsv_to_color(hue, saturation, 0.9, 1.0);
+            let outline = hsv_to_color(hue, 0.4, 1.0, 0.8);
+            draw_circle(node.x, node.y, NODE_RADIUS, fill);
+            draw_circle_lines(node.x, node.y, NODE_RADIUS, 1.5, outline);
+        }
+
+        // ── Minimal HUD strip ──────────────────────────────────────────────
+        // Show active kind indicator at the bottom.
+        {
+            let label = match canvas.active_kind {
+                NodeKind::PulseEmitter => "[1] Emitter  [2] Resonator",
+                NodeKind::Resonator => "[1] Emitter  [2] Resonator",
+            };
+            let active_label = match canvas.active_kind {
+                NodeKind::PulseEmitter => "[1]",
+                NodeKind::Resonator => "[2]",
+            };
+            draw_text(label, 16.0, screen_height() - 20.0, 18.0, DARKGRAY);
+            draw_text(
+                active_label,
+                16.0,
+                screen_height() - 20.0,
+                18.0,
+                WHITE,
+            );
+        }
+
         next_frame().await;
     }
 }
@@ -110,11 +250,75 @@ mod tests {
     /// implementation path.
     #[test]
     fn background_color_matches_spec() {
-        // These literals are the canonical source of truth for this test,
-        // derived by hand from spec §1 ("#04070D").
         assert_eq!(BACKGROUND.r, 4_u8 as f32 / 255.0);
         assert_eq!(BACKGROUND.g, 7_u8 as f32 / 255.0);
         assert_eq!(BACKGROUND.b, 13_u8 as f32 / 255.0);
         assert_eq!(BACKGROUND.a, 1.0);
+    }
+
+    /// hsv_to_color(0,0,0,1) should be black.
+    #[test]
+    fn hsv_black() {
+        let c = hsv_to_color(0.0, 0.0, 0.0, 1.0);
+        assert!(c.r < 0.001 && c.g < 0.001 && c.b < 0.001);
+    }
+
+    /// hsv_to_color(0,0,1,1) should be white.
+    #[test]
+    fn hsv_white() {
+        let c = hsv_to_color(0.0, 0.0, 1.0, 1.0);
+        assert!((c.r - 1.0).abs() < 0.001 && (c.g - 1.0).abs() < 0.001 && (c.b - 1.0).abs() < 0.001);
+    }
+
+    /// The orbital sonar seed places 7 nodes (1 emitter + 6 resonators).
+    #[test]
+    fn seed_orbital_sonar_places_seven_nodes() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        seed_orbital_sonar(&mut canvas);
+        assert_eq!(canvas.nodes.len(), 7, "1 emitter + 6 resonators");
+        let emitter_count = canvas
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::PulseEmitter)
+            .count();
+        let resonator_count = canvas
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Resonator)
+            .count();
+        assert_eq!(emitter_count, 1);
+        assert_eq!(resonator_count, 6);
+    }
+
+    /// After seeding, the emitter is near the canvas centre.
+    #[test]
+    fn seed_emitter_is_at_centre() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        seed_orbital_sonar(&mut canvas);
+        let emitter = canvas
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::PulseEmitter)
+            .unwrap();
+        assert!((emitter.x - 640.0).abs() < 1.0, "emitter x should be 640");
+        assert!((emitter.y - 360.0).abs() < 1.0, "emitter y should be 360");
+    }
+
+    /// After seeding, the emitter starts playing within its beat interval.
+    ///
+    /// We advance slightly more than 2.5 s and expect at least one ripple.
+    #[test]
+    fn seed_emitter_emits_within_beat_interval() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        seed_orbital_sonar(&mut canvas);
+        let dt = 0.016_f32;
+        let steps = (3.0_f32 / dt) as usize; // 3 seconds
+        for _ in 0..steps {
+            canvas.update(dt);
+        }
+        assert!(
+            !canvas.ripples.is_empty(),
+            "emitter should have produced ripples within 3 seconds"
+        );
     }
 }
