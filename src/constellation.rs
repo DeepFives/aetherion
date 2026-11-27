@@ -115,80 +115,77 @@ pub struct ConstellationDef {
 // ── Orbital Sonar ─────────────────────────────────────────────────────────────
 //
 // One slow Pulse Emitter at the canvas centre, surrounded by a ring of
-// six Resonators spread evenly around it.
+// five Resonators spread evenly around it.
 //
-// Beat interval: 2.5 s (within spec's 1.5–4.0 s range; "slow emitter").
+// Beat interval: 3.0 s (within spec's 1.5–4.0 s range; "slow emitter").
 //
 // Resonator degrees are spread across the two-octave grid so the ring plays
 // an arpeggiated chord when the wavefront sweeps through it.
 //
-// Ring radius ≈ 0.125 of canvas width → 160 px on 1280 px canvas.
+// Ring radius ≈ 0.172 of canvas width → 220 px on 1280 px canvas.  Wider
+// spacing keeps the wavefront from striking every resonator at once (ADR-0006:
+// sparse field).
 //
-// Resonator positions (angle α, radius r=0.125 in normalised x, r·(w/h)≈0.222 in y):
+// Resonator positions (angle α, radius r=0.172 in normalised x, r·(w/h)≈0.306 in y):
 //   Because the canvas is 1280×720 (16:9), the ring looks circular when
 //   we apply separate x and y radii:
-//     rx = 0.125 (160px / 1280)
-//     ry = 0.222 (160px / 720)
+//     rx = 0.172 (220px / 1280)
+//     ry = 0.306 (220px / 720)
 //
-// Angles: 0°, 60°, 120°, 180°, 240°, 300°
+// Angles: 0°, 72°, 144°, 216°, 288°
 
-const ORBITAL_SONAR_RX: f32 = 0.125; // 160 / 1280
-const ORBITAL_SONAR_RY: f32 = 0.222; // 160 / 720
+const ORBITAL_SONAR_RX: f32 = 0.172; // 220 / 1280
+const ORBITAL_SONAR_RY: f32 = 0.306; // 220 / 720
 
 /// Helper: compute normalised (x, y) for position i of n around a ring.
 const fn ring_pos(i: usize, n: usize, rx: f32, ry: f32) -> (f32, f32) {
-    // cos/sin are not available as `const fn`, so we hard-code the six angles.
-    // For n=6, angles are multiples of 60°.
-    // cos(k*60°), sin(k*60°) for k=0..5:
-    //   k=0:  cos=1.000  sin=0.000
-    //   k=1:  cos=0.500  sin=0.866
-    //   k=2:  cos=-0.500 sin=0.866
-    //   k=3:  cos=-1.000 sin=0.000
-    //   k=4:  cos=-0.500 sin=-0.866
-    //   k=5:  cos=0.500  sin=-0.866
+    // cos/sin are not available as `const fn`, so we hard-code the five angles.
+    // For n=5, angles are multiples of 72°.
+    // cos(k*72°), sin(k*72°) for k=0..4:
+    //   k=0:  cos=1.000   sin=0.000
+    //   k=1:  cos=0.309   sin=0.951
+    //   k=2:  cos=-0.809  sin=0.588
+    //   k=3:  cos=-0.809  sin=-0.588
+    //   k=4:  cos=0.309   sin=-0.951
     // (sine is positive downward in screen space)
-    let _ = n; // n is baked in for the six-resonator case
+    let _ = n; // n is baked in for the five-resonator case
     let (cos, sin) = match i {
         0 => (1.000_f32, 0.000_f32),
-        1 => (0.500_f32, 0.866_f32),
-        2 => (-0.500_f32, 0.866_f32),
-        3 => (-1.000_f32, 0.000_f32),
-        4 => (-0.500_f32, -0.866_f32),
-        5 => (0.500_f32, -0.866_f32),
+        1 => (0.309_f32, 0.951_f32),
+        2 => (-0.809_f32, 0.588_f32),
+        3 => (-0.809_f32, -0.588_f32),
+        4 => (0.309_f32, -0.951_f32),
         _ => (0.0_f32, 0.0_f32), // unreachable in practice
     };
     (0.5 + rx * cos, 0.5 + ry * sin)
 }
 
 // Resonator ring positions (pre-computed).
-const RP0: (f32, f32) = ring_pos(0, 6, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
-const RP1: (f32, f32) = ring_pos(1, 6, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
-const RP2: (f32, f32) = ring_pos(2, 6, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
-const RP3: (f32, f32) = ring_pos(3, 6, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
-const RP4: (f32, f32) = ring_pos(4, 6, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
-const RP5: (f32, f32) = ring_pos(5, 6, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
+const RP0: (f32, f32) = ring_pos(0, 5, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
+const RP1: (f32, f32) = ring_pos(1, 5, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
+const RP2: (f32, f32) = ring_pos(2, 5, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
+const RP3: (f32, f32) = ring_pos(3, 5, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
+const RP4: (f32, f32) = ring_pos(4, 5, ORBITAL_SONAR_RX, ORBITAL_SONAR_RY);
 
 /// Orbital Sonar node list.
 ///
-/// One slow emitter at centre + six resonators in a ring with spread degrees.
+/// One slow emitter at centre + five resonators in a ring with spread degrees.
 ///
-/// Degree layout (spread across two octaves):
-///   index 0 → degree 1 (high)
-///   index 1 → degree 3
-///   index 2 → degree 5 (mid)
-///   index 3 → degree 7
-///   index 4 → degree 8
-///   index 5 → degree 2
+/// Degree layout (spread evenly across both octaves):
+///   index 0 → degree 0 (highest)
+///   index 1 → degree 2
+///   index 2 → degree 4 (mid)
+///   index 3 → degree 6
+///   index 4 → degree 8 (lowest)
 static ORBITAL_SONAR_NODES: &[NodeDef] = &[
-    // Central emitter — 2.5 s beat interval.
-    NodeDef::emitter(0.5, 0.5, 2.5),
-    // Six resonators at ascending degrees (spread harmonic voicing).
-    NodeDef::resonator(RP0.0, RP0.1, 1),
-    NodeDef::resonator(RP1.0, RP1.1, 3),
-    NodeDef::resonator(RP2.0, RP2.1, 5),
-    NodeDef::resonator(RP3.0, RP3.1, 7),
+    // Central emitter — 3.0 s beat interval.
+    NodeDef::emitter(0.5, 0.5, 3.0),
+    // Five resonators at spread degrees (even harmonic voicing).
+    NodeDef::resonator(RP0.0, RP0.1, 0),
+    NodeDef::resonator(RP1.0, RP1.1, 2),
+    NodeDef::resonator(RP2.0, RP2.1, 4),
+    NodeDef::resonator(RP3.0, RP3.1, 6),
     NodeDef::resonator(RP4.0, RP4.1, 8),
-    NodeDef::resonator(RP5.0, RP5.1, 2),
 ];
 
 /// **Orbital Sonar** — the default constellation (index 0).
@@ -406,8 +403,8 @@ mod tests {
             .filter(|n| n.kind == NodeKind::Resonator)
             .count();
         assert_eq!(emitters, 1, "Orbital Sonar must have exactly 1 emitter");
-        assert_eq!(resonators, 6, "Orbital Sonar must have exactly 6 resonators");
-        assert_eq!(ORBITAL_SONAR.nodes.len(), 7);
+        assert_eq!(resonators, 5, "Orbital Sonar must have exactly 5 resonators");
+        assert_eq!(ORBITAL_SONAR.nodes.len(), 6);
     }
 
     /// Orbital Sonar emitter is at the centre (norm_x ≈ 0.5, norm_y ≈ 0.5).
@@ -683,7 +680,7 @@ mod tests {
         );
     }
 
-    /// Loading Orbital Sonar produces emitters with beat_interval = 2.5 s.
+    /// Loading Orbital Sonar produces an emitter with beat_interval = 3.0 s.
     #[test]
     fn orbital_sonar_emitter_has_correct_beat_interval() {
         use crate::physics::NodeState;
@@ -699,8 +696,8 @@ mod tests {
         match &emitter.state {
             NodeState::Emitter { beat_interval, .. } => {
                 assert!(
-                    (*beat_interval - 2.5).abs() < 0.01,
-                    "Orbital Sonar emitter beat interval should be 2.5 s, got {beat_interval}"
+                    (*beat_interval - 3.0).abs() < 0.01,
+                    "Orbital Sonar emitter beat interval should be 3.0 s, got {beat_interval}"
                 );
             }
             _ => panic!("expected Emitter state"),

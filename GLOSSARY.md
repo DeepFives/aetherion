@@ -10,9 +10,9 @@ Canonical domain language. Terms here are binding for code, UI copy, and docs; w
 
 **Pulse Emitter** — Node kind 1 (cyan). Emits a primary ripple at its beat interval. Pitchless.
 
-**Resonator** — Node kind 2 (teal/violet). Silent until struck. On being struck: plays its assigned note and emits a secondary ripple. Inactive for ~350 ms after triggering (cooldown).
+**Resonator** — Node kind 2 (teal/violet). Silent until struck by a wavefront at or above the strike threshold. On being struck: plays its assigned note and emits a secondary ripple at a fraction of the striking amplitude. Inactive for ~350 ms after triggering (cooldown).
 
-**Sub-Anchor** — Node kind 3 (deep indigo). Low-octave drone/swell triggered only by wave intersections whose amplitude at the node exceeds a fixed threshold constant (Round 2, Q2).
+**Sub-Anchor** — Node kind 3 (deep indigo). Low-octave drone/swell triggered only by wave intersections whose amplitude at the node reaches the strike threshold (shared with Resonators; ADR 0006).
 
 **Ripple** — An expanding circular wavefront, tracked as `(origin, radius, max_radius, amplitude, hue)`. Decays naturally.
 
@@ -20,7 +20,7 @@ Canonical domain language. Terms here are binding for code, UI copy, and docs; w
 
 **Wave Grid** — The 2D heightfield simulation grid underlying ripple propagation (200×112 cells, Round 2, Q4), fed to the GLSL water shader.
 
-**Strike** — A wavefront crossing a node's position. A node reacts at most once per ring pass; a boundary-reflected ring may strike again on its return pass (Round 2, Q1; ADR 0004).
+**Strike** — A wavefront crossing a node's position with amplitude at or above the strike threshold (ADR 0006). A node reacts at most once per ring pass; a boundary-reflected ring may strike again on its return pass (Round 2, Q1; ADR 0004).
 
 **Beat interval** — A Pulse Emitter's period between primary ripple emissions (1.5–4.0 s nominal).
 

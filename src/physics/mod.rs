@@ -26,9 +26,14 @@ pub const RIPPLE_MAX_RADIUS: f32 = 1600.0;
 /// Initial amplitude of a primary ripple emitted by a Pulse Emitter.
 pub const PRIMARY_AMPLITUDE: f32 = 1.0;
 
-/// Initial amplitude of a secondary ripple emitted by a Resonator on strike.
-/// Slightly lower so the system naturally decays.
-pub const SECONDARY_AMPLITUDE: f32 = 0.65;
+/// Fraction of the striking ripple's amplitude carried by the secondary
+/// ripple a Resonator emits on strike (ADR-0006).
+///
+/// A struck wavefront of amplitude `a` spawns a secondary ripple at
+/// `SECONDARY_AMPLITUDE_FACTOR * a`, so each resonator→ripple→resonator
+/// generation is quieter than the last and the cascade dies out naturally
+/// within a few bounces instead of feeding itself at full strength.
+pub const SECONDARY_AMPLITUDE_FACTOR: f32 = 0.6;
 
 /// Amplitude decay rate per second (multiplicative).
 /// 0.6^s means the ripple amplitude drops to ~36% per second.
@@ -36,6 +41,14 @@ pub const AMPLITUDE_DECAY: f32 = 0.5;
 
 /// Minimum amplitude below which a ripple is culled (inaudible).
 pub const MIN_AMPLITUDE: f32 = 0.01;
+
+/// Hard ceiling on simultaneous ripples (ADR-0006).
+///
+/// Every strike emits a secondary ripple and every reflection adds passes,
+/// so unbounded ripple growth is possible during dense cascades.  When the
+/// cap is exceeded the OLDEST ripples are culled first; combined with the
+/// strike threshold this keeps the canvas from saturating wall-to-wall.
+pub const MAX_RIPPLES: usize = 48;
 
 /// Cooldown after a Resonator is struck: 350 ms (ADR-0004).
 pub const RESONATOR_COOLDOWN_SECS: f32 = 0.350;
@@ -52,16 +65,22 @@ pub const RESONATOR_HUE: f32 = 0.750; // 270/360
 /// Hue of a Sub-Anchor (deep indigo, HSV hue ~250°).
 pub const SUB_ANCHOR_HUE: f32 = 0.694; // 250/360
 
-/// Wave amplitude threshold above which a Sub-Anchor triggers its drone.
+/// Wave amplitude threshold below which a wavefront is too weak to strike
+/// any node (ADR-0006).
 ///
 /// A ripple's amplitude starts at 1.0 (PRIMARY_AMPLITUDE) and decays by
-/// AMPLITUDE_DECAY per second.  Requiring ≥ 0.3 means only fresh,
-/// high-energy wavefronts activate a Sub-Anchor — distant or decayed ripples
-/// that arrive with amplitude < 0.3 are ignored.
+/// AMPLITUDE_DECAY per second.  Requiring ≥ 0.4 means only fresh,
+/// high-energy wavefronts strike — decayed echo ripples that arrive with
+/// amplitude < 0.4 are ignored, which bounds the
+/// resonator→ripple→resonator feedback cascade to a few naturally
+/// quieting generations instead of runaway noise.
 ///
-/// GLOSSARY: "Sub-Anchor — triggered only by wave intersections whose
-/// amplitude at the node exceeds a fixed threshold constant".
-pub const SUB_ANCHOR_THRESHOLD: f32 = 0.3;
+/// Applies to BOTH struck kinds — Resonators and Sub-Anchors.  (Previously
+/// only Sub-Anchors were amplitude-gated; see ADR-0006.)
+///
+/// GLOSSARY: "Strike — a wavefront crossing a node's position with
+/// amplitude at or above the strike threshold".
+pub const STRIKE_THRESHOLD: f32 = 0.4;
 
 /// Maximum scroll-wheel pitch offset in scale degrees, in either direction.
 ///
@@ -98,8 +117,8 @@ pub enum NodeKind {
     PulseEmitter,
     /// Kind 2 — teal/violet.  Silent until struck; plays note + secondary ripple.
     Resonator,
-    /// Kind 3 — deep indigo.  Low-octave drone/swell triggered only when wave
-    /// amplitude at the node exceeds `SUB_ANCHOR_THRESHOLD`.
+    /// Kind 3 — deep indigo.  Low-octave drone/swell triggered only by wave
+    /// intersections whose amplitude reaches `STRIKE_THRESHOLD`.
     SubAnchor,
 }
 
@@ -190,7 +209,7 @@ pub enum NodeState {
     /// Kind-gating: no amplitude threshold (always fires on crossing).
     Resonator(StrikeableState),
     /// Sub-Anchor: drone/swell triggered only when the striking ripple's
-    /// amplitude exceeds `SUB_ANCHOR_THRESHOLD`.
+    /// amplitude reaches `STRIKE_THRESHOLD`.
     SubAnchor(StrikeableState),
 }
 
@@ -347,7 +366,11 @@ impl Ripple {
     }
 
     /// Create a secondary ripple at `(ox, oy)` (emitted by a struck Resonator).
-    pub fn new_secondary(ox: f32, oy: f32, hue: f32) -> Self {
+    ///
+    /// `strike_amplitude` is the striking ripple's amplitude at the moment of
+    /// the strike; the secondary starts at `SECONDARY_AMPLITUDE_FACTOR ×`
+    /// that value, so each echo generation is quieter than the last (ADR-0006).
+    pub fn new_secondary(ox: f32, oy: f32, hue: f32, strike_amplitude: f32) -> Self {
         Self {
             id: next_ripple_id(),
             pass: 0,
@@ -355,7 +378,7 @@ impl Ripple {
             origin_y: oy,
             radius: 0.0,
             max_radius: RIPPLE_MAX_RADIUS,
-            amplitude: SECONDARY_AMPLITUDE,
+            amplitude: strike_amplitude * SECONDARY_AMPLITUDE_FACTOR,
             hue,
         }
     }
@@ -698,7 +721,7 @@ impl Canvas {
         // yet recorded as struck.
         //
         // "Eligible" Sub-Anchor = same guard, PLUS the ripple's amplitude must
-        // exceed SUB_ANCHOR_THRESHOLD at the moment of crossing.
+        // exceed STRIKE_THRESHOLD at the moment of crossing.
         //
         // prev_r is reconstructed as `radius - RIPPLE_SPEED * dt` because
         // `tick` adds exactly `RIPPLE_SPEED * dt` to radius.
@@ -745,10 +768,10 @@ impl Canvas {
                     continue;
                 }
 
-                // Sub-Anchor: skip if amplitude is below threshold.
-                if node_kind == NodeKind::SubAnchor
-                    && ripple.amplitude < SUB_ANCHOR_THRESHOLD
-                {
+                // Amplitude gate (ADR-0006): only fresh, high-energy wavefronts
+                // strike.  Applies to Resonators and Sub-Anchors alike — decayed
+                // echo ripples pass through silently instead of retriggering.
+                if ripple.amplitude < STRIKE_THRESHOLD {
                     continue;
                 }
 
@@ -834,15 +857,34 @@ impl Canvas {
             }
         }
 
+        // Enforce the ripple cap (ADR-0006): primary emissions during this
+        // update may have pushed past MAX_RIPPLES; cull the oldest.
+        self.enforce_ripple_cap();
+
         strikes
     }
 
     /// Spawn a secondary ripple at the given node position.
     ///
-    /// Called by the main loop after processing a [`StrikeEvent`].
-    pub fn spawn_secondary_ripple(&mut self, x: f32, y: f32) {
-        self.ripples
-            .push(Ripple::new_secondary(x, y, RESONATOR_HUE));
+    /// Called by the main loop after processing a [`StrikeEvent`].  The new
+    /// ripple inherits `SECONDARY_AMPLITUDE_FACTOR × strike_amplitude`
+    /// (ADR-0006: each echo generation quieter).
+    pub fn spawn_secondary_ripple(&mut self, x: f32, y: f32, strike_amplitude: f32) {
+        self.ripples.push(Ripple::new_secondary(
+            x,
+            y,
+            RESONATOR_HUE,
+            strike_amplitude,
+        ));
+        self.enforce_ripple_cap();
+    }
+
+    /// Cull the oldest ripples so at most [`MAX_RIPPLES`] remain (ADR-0006).
+    fn enforce_ripple_cap(&mut self) {
+        let excess = self.ripples.len().saturating_sub(MAX_RIPPLES);
+        if excess > 0 {
+            self.ripples.drain(0..excess);
+        }
     }
 }
 
@@ -1318,6 +1360,82 @@ mod tests {
         assert_eq!(*canvas.active_scale(), SCALE_C_LYDIAN);
     }
 
+    // ── Strike amplitude gate (ADR-0006) ─────────────────────────────────────
+
+    /// A Resonator is NOT struck by a wavefront below STRIKE_THRESHOLD —
+    /// decayed echo ripples pass through silently (previously only Sub-Anchors
+    /// were gated; ADR-0006 extends the gate to both kinds).
+    #[test]
+    fn resonator_silent_below_strike_threshold() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_resonator(640.0, 360.0, 720.0));
+
+        let mut ripple = Ripple::new_primary(540.0, 360.0, EMITTER_HUE);
+        ripple.amplitude = STRIKE_THRESHOLD - 0.05; // below threshold
+        ripple.radius = 95.0; // just before node at dist=100
+        canvas.ripples.push(ripple);
+
+        let events = canvas.update(0.016);
+        assert_eq!(
+            events.len(),
+            0,
+            "Resonator must NOT trigger below the strike threshold"
+        );
+    }
+
+    /// A Resonator IS struck by a wavefront at/above STRIKE_THRESHOLD.
+    #[test]
+    fn resonator_triggers_at_strike_threshold() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_resonator(640.0, 360.0, 720.0));
+
+        let mut ripple = Ripple::new_primary(540.0, 360.0, EMITTER_HUE);
+        ripple.amplitude = STRIKE_THRESHOLD + 0.1;
+        ripple.radius = 95.0;
+        canvas.ripples.push(ripple);
+
+        let events = canvas.update(0.016);
+        assert_eq!(events.len(), 1, "Resonator must trigger above threshold");
+    }
+
+    /// A secondary ripple inherits SECONDARY_AMPLITUDE_FACTOR of the striking
+    /// amplitude (ADR-0006: each echo generation quieter).
+    #[test]
+    fn secondary_ripple_attenuates_by_factor() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.spawn_secondary_ripple(100.0, 100.0, 0.9);
+
+        let r = canvas.ripples.last().expect("ripple spawned");
+        let expected = 0.9 * SECONDARY_AMPLITUDE_FACTOR;
+        assert!(
+            (r.amplitude - expected).abs() < 1e-5,
+            "secondary amplitude should be {expected}, got {}",
+            r.amplitude
+        );
+    }
+
+    /// The ripple cap (MAX_RIPPLES) culls the OLDEST ripples first (ADR-0006).
+    #[test]
+    fn ripple_cap_culls_oldest() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        // Push more than the cap.
+        for i in 0..(MAX_RIPPLES + 4) {
+            let mut r = Ripple::new_primary(100.0, 100.0, EMITTER_HUE);
+            r.id = (i + 1) as u64; // increasing ids: oldest = smallest id
+            canvas.ripples.push(r);
+        }
+        canvas.enforce_ripple_cap();
+
+        assert_eq!(canvas.ripples.len(), MAX_RIPPLES, "cap must be enforced");
+        // The survivors must be the NEWEST (highest ids).
+        let min_id = canvas.ripples.iter().map(|r| r.id).min().unwrap();
+        assert_eq!(
+            min_id,
+            5, // ids 1..=4 culled (MAX_RIPPLES+4 total), 5 is the oldest survivor
+            "oldest ripples must be culled first"
+        );
+    }
+
     // ── Sub-Anchor: amplitude threshold ──────────────────────────────────────
 
     /// A Sub-Anchor is NOT triggered when the ripple amplitude is below the
@@ -1329,7 +1447,7 @@ mod tests {
 
         // Inject a ripple with amplitude just below the threshold.
         let mut ripple = Ripple::new_primary(540.0, 360.0, SUB_ANCHOR_HUE);
-        ripple.amplitude = SUB_ANCHOR_THRESHOLD - 0.05; // below threshold
+        ripple.amplitude = STRIKE_THRESHOLD - 0.05; // below threshold
         ripple.radius = 95.0; // just before node at dist=100
         canvas.ripples.push(ripple);
 
@@ -1349,7 +1467,7 @@ mod tests {
 
         // Inject a ripple with amplitude above the threshold.
         let mut ripple = Ripple::new_primary(540.0, 360.0, SUB_ANCHOR_HUE);
-        ripple.amplitude = SUB_ANCHOR_THRESHOLD + 0.1; // above threshold
+        ripple.amplitude = STRIKE_THRESHOLD + 0.1; // above threshold
         ripple.radius = 95.0;
         canvas.ripples.push(ripple);
 
@@ -1375,7 +1493,7 @@ mod tests {
 
         // First hit (above threshold) — triggers.
         let mut r1 = Ripple::new_primary(540.0, 360.0, SUB_ANCHOR_HUE);
-        r1.amplitude = SUB_ANCHOR_THRESHOLD + 0.2;
+        r1.amplitude = STRIKE_THRESHOLD + 0.2;
         r1.radius = 95.0;
         canvas.ripples.push(r1);
         let events1 = canvas.update(0.016);
@@ -1384,7 +1502,7 @@ mod tests {
 
         // Second hit while in cooldown — must NOT trigger.
         let mut r2 = Ripple::new_primary(540.0, 360.0, SUB_ANCHOR_HUE);
-        r2.amplitude = SUB_ANCHOR_THRESHOLD + 0.2;
+        r2.amplitude = STRIKE_THRESHOLD + 0.2;
         r2.radius = 95.0;
         canvas.ripples.push(r2);
         let events2 = canvas.update(0.016);

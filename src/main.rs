@@ -494,7 +494,11 @@ async fn main() {
 
             // Resonators emit a secondary ripple; Sub-Anchors are silent emitters.
             if strike.node_kind == NodeKind::Resonator {
-                canvas.spawn_secondary_ripple(strike.node_x, strike.node_y);
+                canvas.spawn_secondary_ripple(
+                    strike.node_x,
+                    strike.node_y,
+                    strike.amplitude,
+                );
             }
         }
 
@@ -631,12 +635,12 @@ mod tests {
         assert!((c.r - 1.0).abs() < 0.001 && (c.g - 1.0).abs() < 0.001 && (c.b - 1.0).abs() < 0.001);
     }
 
-    /// The Orbital Sonar constellation places 7 nodes (1 emitter + 6 resonators).
+    /// The Orbital Sonar constellation places 6 nodes (1 emitter + 5 resonators).
     #[test]
-    fn orbital_sonar_places_seven_nodes() {
+    fn orbital_sonar_places_six_nodes() {
         let mut canvas = Canvas::new(1280.0, 720.0);
         load_constellation(&mut canvas, &ALL_CONSTELLATIONS[0]);
-        assert_eq!(canvas.nodes.len(), 7, "1 emitter + 6 resonators");
+        assert_eq!(canvas.nodes.len(), 6, "1 emitter + 5 resonators");
         let emitter_count = canvas
             .nodes
             .iter()
@@ -648,7 +652,7 @@ mod tests {
             .filter(|n| n.kind == NodeKind::Resonator)
             .count();
         assert_eq!(emitter_count, 1);
-        assert_eq!(resonator_count, 6);
+        assert_eq!(resonator_count, 5);
     }
 
     /// Key 3 selects Sub-Anchor as the active node kind.
