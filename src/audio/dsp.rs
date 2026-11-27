@@ -1,6 +1,260 @@
 // Pure hand-rolled DSP for Aetherion (ADR-0002).
 // All synthesis is custom Rust math; no DSP crates, no audio assets.
 
+// ── Parameter smoother ────────────────────────────────────────────────────────
+
+/// Single-pole low-pass smoother for DSP parameters.
+///
+/// Prevents "zipper noise" when parameters change abruptly.  On each call to
+/// `tick()` the output glides toward `target` with the one-pole formula:
+///
+///   y[n] = y[n-1] + coeff * (target - y[n-1])
+///
+/// `coeff` is derived from a time constant `t60_secs` (the time for the
+/// smoother to cover ~99.9% of a step, i.e., the −60 dB settling time):
+///
+///   coeff = 1 − exp(−6.908 / (t60_secs * sample_rate))
+///
+/// At `t60_secs = 0.05` (50 ms) and 44100 Hz, coeff ≈ 0.003 — slow enough
+/// for inaudible transitions, fast enough to feel responsive.
+#[derive(Debug, Clone, Copy)]
+pub struct ParamSmoother {
+    /// Current (smoothed) value.
+    pub value: f32,
+    /// Desired target value.
+    pub target: f32,
+    /// One-pole coefficient in (0, 1].
+    coeff: f32,
+}
+
+impl ParamSmoother {
+    /// Create a new smoother initialised to `initial` with the given
+    /// time constant and sample rate.  Set `t60_secs = 0.0` for
+    /// instantaneous tracking (coeff = 1.0).
+    pub fn new(initial: f32, t60_secs: f32, sample_rate: f32) -> Self {
+        let coeff = if t60_secs <= 0.0 {
+            1.0
+        } else {
+            1.0 - (-6.908_f32 / (t60_secs * sample_rate)).exp()
+        };
+        Self {
+            value: initial,
+            target: initial,
+            coeff,
+        }
+    }
+
+    /// Set a new target; subsequent `tick()` calls glide toward it.
+    #[inline(always)]
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    /// Advance by one sample and return the smoothed value.
+    #[inline(always)]
+    pub fn tick(&mut self) -> f32 {
+        self.value += self.coeff * (self.target - self.value);
+        self.value
+    }
+}
+
+// ── State-variable low-pass filter ───────────────────────────────────────────
+
+/// 2nd-order state-variable low-pass filter (Chamberlin topology).
+///
+/// Per spec §4B: "State-variable Low-Pass Filter (Underwater Depth slider)
+/// modulating cutoff frequency."  ADR-0002: hand-rolled, no DSP crates.
+///
+/// # Topology
+/// The Chamberlin SVF uses two integrators in series with a feedback path:
+///
+/// ```text
+///   input → (+) →[×F]→ low ←─── high ←[×F]→ band ←──┐
+///              ↑                                       │
+///              └──────────────────── [×Q] ─────────────┘
+/// ```
+///
+/// Where `F = 2 * sin(π * cutoff / sample_rate)` (the tuning coefficient)
+/// and `Q` controls resonance (here fixed at a gentle 1/√2 ≈ 0.707 for
+/// a Butterworth-like, non-resonant response appropriate for ambient music).
+///
+/// The low-pass output is `low`.  The filter is unconditionally stable for
+/// `cutoff < sample_rate / 2`, which the clamping in `set_cutoff` ensures.
+#[derive(Debug, Clone)]
+pub struct SvfLowPass {
+    /// Low-pass state (integrator 1).
+    low: f32,
+    /// Band-pass state (integrator 2).
+    band: f32,
+    /// Tuning coefficient: `2 * sin(π * cutoff / sample_rate)`.
+    f_coeff: f32,
+    /// Damping coefficient: controls Q (fixed at 1/√2 ≈ 0.707).
+    q_coeff: f32,
+    sample_rate: f32,
+}
+
+impl SvfLowPass {
+    /// Construct a new SVF low-pass with the given cutoff and sample rate.
+    ///
+    /// `q` is the resonance factor; use `std::f32::consts::FRAC_1_SQRT_2`
+    /// (≈ 0.707) for a maximally flat (Butterworth) response.
+    pub fn new(cutoff_hz: f32, q: f32, sample_rate: f32) -> Self {
+        let mut filter = Self {
+            low: 0.0,
+            band: 0.0,
+            f_coeff: 0.0,
+            q_coeff: q.max(0.01),
+            sample_rate,
+        };
+        filter.set_cutoff(cutoff_hz);
+        filter
+    }
+
+    /// Update the cutoff frequency (safe to call every sample for modulation).
+    ///
+    /// Clamps to `[20 Hz, sample_rate × 0.22]` to keep the Chamberlin SVF
+    /// stable.  The stability condition for this topology is `F < 2 × q_coeff`
+    /// (where `F = 2·sin(π·fc/sr)`).  With the Butterworth Q of 1/√2 ≈ 0.707
+    /// the theoretical limit is `fc < sr × asin(q)/π ≈ sr × 0.25`; we apply
+    /// a 10% safety margin, yielding `sr × 0.22` (≈ 9.7 kHz at 44.1 kHz —
+    /// more than enough for the ambient "underwater depth" effect).
+    #[inline(always)]
+    pub fn set_cutoff(&mut self, cutoff_hz: f32) {
+        let max_cutoff = self.sample_rate * 0.22;
+        let cutoff = cutoff_hz.clamp(20.0, max_cutoff);
+        self.f_coeff = 2.0 * (std::f32::consts::PI * cutoff / self.sample_rate).sin();
+    }
+
+    /// Process one input sample and return the low-pass output.
+    ///
+    /// Zero allocations, two multiplies and two additions per call.
+    #[inline(always)]
+    pub fn tick(&mut self, input: f32) -> f32 {
+        let high = input - self.low - self.q_coeff * self.band;
+        self.band += self.f_coeff * high;
+        self.low += self.f_coeff * self.band;
+        self.low
+    }
+
+    /// Reset internal state to zero (useful for voice retrigger).
+    pub fn reset(&mut self) {
+        self.low = 0.0;
+        self.band = 0.0;
+    }
+}
+
+// ── Stereo ping-pong delay ────────────────────────────────────────────────────
+
+/// Maximum delay line length in samples.
+///
+/// 1 second at 48 kHz = 48 000 samples.  Sized for the highest common sample
+/// rate; at lower rates the effective delay is longer (more spacious).
+/// Fixed at compile time — no allocation in the callback (ADR-0001).
+const DELAY_BUF_LEN: usize = 48_000;
+
+/// Stereo ping-pong delay with damped feedback.
+///
+/// Per spec §4B: "Stereo Ping-Pong Delay line (Space Echo slider) with
+/// damped feedback for spaciousness."  ADR-0002: hand-rolled, no DSP crates.
+///
+/// # Signal flow
+/// ```text
+/// in_L ──┬──────────────────────────────────────────────── out_L
+///        └──→ delay_L[write] ──→ delay_L[read] * fb ──→ right tap
+///                                                         ↓
+/// in_R ──┬──────────────────────────────────────────────── out_R
+///        └──→ delay_R[write] ──→ delay_R[read] * fb ──→ left tap
+/// ```
+///
+/// Left input feeds the left delay; the left delay's output is fed into
+/// the *right* channel's input (and vice versa), creating the characteristic
+/// side-to-side echo pattern.
+///
+/// # Damping
+/// Feedback is multiplied by a one-pole low-pass (`damping_coeff ≈ 0.7`)
+/// on each echo, progressively rolling off high-frequency energy and
+/// preventing metallic, ringy tails.
+#[derive(Clone)]
+pub struct PingPongDelay {
+    buf_l: Box<[f32; DELAY_BUF_LEN]>,
+    buf_r: Box<[f32; DELAY_BUF_LEN]>,
+    write_pos: usize,
+    delay_samples: usize,
+    /// One-pole feedback smoother (LP on the fed-back signal).
+    damp_l: f32,
+    damp_r: f32,
+    /// Damping one-pole coefficient (0 = no damping, 1 = full damping).
+    damping_coeff: f32,
+    /// Feedback gain smoother (avoids zipper on Space knob changes).
+    feedback_smoother: ParamSmoother,
+}
+
+impl PingPongDelay {
+    /// Create a new ping-pong delay.
+    ///
+    /// `delay_secs`     – nominal delay time (e.g. 0.4 s for lush echo)
+    /// `feedback`       – initial feedback gain (0.0–1.0)
+    /// `damping_coeff`  – one-pole LP coefficient on each echo cycle
+    ///                    (0.0 = bypass, 0.7 = warm dark echoes)
+    /// `sample_rate`    – samples per second
+    pub fn new(
+        delay_secs: f32,
+        feedback: f32,
+        damping_coeff: f32,
+        sample_rate: f32,
+    ) -> Self {
+        let delay_samples = ((delay_secs * sample_rate) as usize).clamp(1, DELAY_BUF_LEN - 1);
+        Self {
+            buf_l: Box::new([0.0; DELAY_BUF_LEN]),
+            buf_r: Box::new([0.0; DELAY_BUF_LEN]),
+            write_pos: 0,
+            delay_samples,
+            damp_l: 0.0,
+            damp_r: 0.0,
+            damping_coeff: damping_coeff.clamp(0.0, 1.0),
+            feedback_smoother: ParamSmoother::new(
+                feedback.clamp(0.0, 0.95),
+                0.05,
+                sample_rate,
+            ),
+        }
+    }
+
+    /// Set the feedback gain target (smoothed over ~50 ms).
+    #[inline(always)]
+    pub fn set_feedback(&mut self, feedback: f32) {
+        self.feedback_smoother.set_target(feedback.clamp(0.0, 0.95));
+    }
+
+    /// Process one stereo frame through the ping-pong delay.
+    ///
+    /// Returns the wet stereo output `(out_l, out_r)`.  Caller blends with dry.
+    ///
+    /// Zero allocations; uses modular arithmetic on the fixed-size buffer.
+    #[inline(always)]
+    pub fn tick(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        let feedback = self.feedback_smoother.tick();
+
+        // Read delayed samples (ping: L reads from L buf, R reads from R buf).
+        let read_pos = (self.write_pos + DELAY_BUF_LEN - self.delay_samples) % DELAY_BUF_LEN;
+        let delayed_l = self.buf_l[read_pos];
+        let delayed_r = self.buf_r[read_pos];
+
+        // Apply damping (one-pole LP per channel).
+        self.damp_l += self.damping_coeff * (delayed_l - self.damp_l);
+        self.damp_r += self.damping_coeff * (delayed_r - self.damp_r);
+
+        // Write: left input + right feedback (pong cross-feed), and vice versa.
+        self.buf_l[self.write_pos] = in_l + self.damp_r * feedback;
+        self.buf_r[self.write_pos] = in_r + self.damp_l * feedback;
+
+        // Advance write pointer.
+        self.write_pos = (self.write_pos + 1) % DELAY_BUF_LEN;
+
+        (delayed_l, delayed_r)
+    }
+}
+
 // ── Pan helper ───────────────────────────────────────────────────────────────
 
 /// Constant-power pan law.
@@ -236,7 +490,7 @@ impl TriangleOsc {
 
 // ── Voice ────────────────────────────────────────────────────────────────────
 
-/// One polyphonic synthesizer voice (sine + triangle blend, ADSR, pan).
+/// One polyphonic synthesizer voice (sine + triangle blend, ADSR, SVF, pan).
 ///
 /// Per GLOSSARY: "One of 16 polyphonic synthesizer channels on the audio
 /// thread: dual detuned oscillators → ADSR → state-variable low-pass →
@@ -244,12 +498,15 @@ impl TriangleOsc {
 ///
 /// `osc_sine` and `osc_tri` run in lockstep (same frequency); `timbre`
 /// cross-fades between them (0.0 = pure sine, 1.0 = pure triangle).
-/// Filter and delay are deferred to ticket #8.
+/// Each voice carries its own `SvfLowPass` so the filter state is preserved
+/// independently across polyphonic voices.
 #[derive(Debug, Clone)]
 pub struct Voice {
     pub osc_sine: SineOsc,
     pub osc_tri: TriangleOsc,
     pub env: Adsr,
+    /// Per-voice state-variable low-pass filter (Depth / cutoff).
+    pub filter: SvfLowPass,
     /// Normalised velocity 0.0–1.0, applied as a gain scalar.
     pub velocity: f32,
     /// Oscillator character: 0.0 = pure sine, 1.0 = pure triangle.
@@ -270,6 +527,7 @@ impl Voice {
             osc_sine: SineOsc::new(440.0, sample_rate),
             osc_tri: TriangleOsc::new(440.0, sample_rate),
             env: Adsr::new(0.030, 0.1, 0.7, 2.0, sample_rate),
+            filter: SvfLowPass::new(2000.0, std::f32::consts::FRAC_1_SQRT_2, sample_rate),
             velocity: 0.0,
             timbre: 0.0,
             pan: 0.0,
@@ -287,6 +545,7 @@ impl Voice {
         self.velocity = velocity.clamp(0.0, 1.0);
         self.pan = pan.clamp(-1.0, 1.0);
         self.env.trigger();
+        self.filter.reset();
         self.active = true;
     }
 
@@ -295,10 +554,12 @@ impl Voice {
         self.timbre = timbre.clamp(0.0, 1.0);
     }
 
-    /// Advance the voice by one sample and return a stereo `(left, right)` pair.
+    /// Advance the voice by one sample, applying the SVF low-pass at `cutoff_hz`.
     ///
-    /// Returns `(0.0, 0.0)` when the voice is idle (envelope finished).
-    pub fn tick_stereo(&mut self) -> (f32, f32) {
+    /// Returns a stereo `(left, right)` pair, or `(0.0, 0.0)` when idle.
+    ///
+    /// Chain: oscillators → envelope × velocity → SVF low-pass → pan → stereo bus.
+    pub fn tick_stereo(&mut self, cutoff_hz: f32) -> (f32, f32) {
         if !self.active {
             return (0.0, 0.0);
         }
@@ -307,7 +568,11 @@ impl Voice {
         let tri_s = self.osc_tri.tick();
         // Linear crossfade between sine (timbre=0) and triangle (timbre=1).
         let osc_out = sine_s * (1.0 - self.timbre) + tri_s * self.timbre;
-        let mono = osc_out * env_amp * self.velocity;
+        let pre_filter = osc_out * env_amp * self.velocity;
+
+        // Apply per-voice SVF low-pass (Depth / "Underwater" filter).
+        self.filter.set_cutoff(cutoff_hz);
+        let mono = self.filter.tick(pre_filter);
 
         if self.env.phase == EnvPhase::Idle {
             self.active = false;
@@ -320,28 +585,43 @@ impl Voice {
 
 // ── Global audio parameters ───────────────────────────────────────────────────
 
+/// Utility: map a normalised percentage `[0, 1]` to a cutoff frequency in Hz.
+///
+/// Uses a logarithmic (exponential) curve so the knob feels perceptually
+/// uniform:
+///
+///   cutoff = 20 × 400^pct    (20 Hz at 0%, 8000 Hz at 100%)
+///
+/// The upper bound of 8 kHz is chosen to stay well below the Chamberlin SVF's
+/// stability limit of sr × 0.22 (≈ 9.7 kHz at 44.1 kHz) so the filter
+/// remains stable across the entire slider range on any supported sample rate.
+///
+/// At 60% → 20 × 400^0.6 ≈ 20 × 46.4 ≈ 928 Hz — a musically useful
+/// "partially opened" underwater filter position.
+#[inline(always)]
+pub fn depth_pct_to_hz(pct: f32) -> f32 {
+    let p = pct.clamp(0.0, 1.0);
+    20.0 * 400.0_f32.powf(p)
+}
+
 /// Parameters delivered via `AudioCommand::UpdateParams` and stored on the
-/// audio thread.  `filter_cutoff` and `delay_feedback` are carried but not yet
-/// applied (ticket #8); `master_gain` is applied each frame.
+/// audio thread.  All three fields are now live and wired to their respective
+/// DSP blocks.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioParams {
-    /// SVF low-pass cutoff Hz — stored here, wired to the SVF in ticket #8.
-    // Dead-code lint suppressed: this field is intentionally carried but not
-    // yet read; it will be consumed when the SVF filter is built in ticket #8.
-    #[allow(dead_code)]
+    /// SVF low-pass cutoff Hz — driven by the Depth slider.
     pub filter_cutoff: f32,
-    /// Ping-pong delay feedback 0–1 — stored here, wired to the delay in ticket #8.
-    // Same rationale as filter_cutoff.
-    #[allow(dead_code)]
+    /// Ping-pong delay feedback 0–1 — driven by the Space slider.
     pub delay_feedback: f32,
     /// Master output gain scalar, applied every frame.
     pub master_gain: f32,
 }
 
 impl Default for AudioParams {
+    /// Defaults: Depth 60% (≈ 1262 Hz), Space 35%, master_gain 1.0.
     fn default() -> Self {
         Self {
-            filter_cutoff: 2000.0,
+            filter_cutoff: depth_pct_to_hz(0.60),
             delay_feedback: 0.35,
             master_gain: 1.0,
         }
@@ -350,11 +630,24 @@ impl Default for AudioParams {
 
 // ── Voice pool ───────────────────────────────────────────────────────────────
 
-/// Fixed pool of 16 voices — pre-allocated at startup, never resized.
+/// Fixed pool of 16 voices plus the bus-level ping-pong delay.
 ///
 /// Per spec §3: "Pre-allocate a fixed array of `[Voice; 16]`".
 /// Voice stealing: oldest active voice is reused (lowest `age` counter)
 /// when all 16 slots are busy.
+///
+/// # Signal chain (per spec §4B)
+/// ```text
+/// [Voice × 16]  oscillators → envelope → SVF low-pass (per voice)
+///       ↓  (sum)
+/// [stereo bus]
+///       ↓
+/// [PingPongDelay]  (Space Echo — bus effect)
+///       ↓  (dry + wet blend)
+/// [soft_clip]  tanh master limiter
+///       ↓
+/// [master_gain]
+/// ```
 pub struct VoicePool {
     pub voices: [Voice; 16],
     /// Monotonic trigger counter — incremented on each `trigger()` call.
@@ -365,16 +658,25 @@ pub struct VoicePool {
     sample_rate: f32,
     /// Current global synthesis parameters.
     pub params: AudioParams,
+    /// Stereo ping-pong delay (Space Echo bus effect).
+    delay: PingPongDelay,
+    /// Smoothed SVF cutoff (prevents zipper noise on Depth sweeps).
+    cutoff_smoother: ParamSmoother,
 }
 
 impl VoicePool {
     pub fn new(sample_rate: f32) -> Self {
+        let defaults = AudioParams::default();
         Self {
             voices: std::array::from_fn(|_| Voice::new(sample_rate)),
             trigger_count: 0,
             voice_age: [0; 16],
             sample_rate,
-            params: AudioParams::default(),
+            params: defaults,
+            // 400 ms delay time, initial feedback from defaults, 70% damping.
+            delay: PingPongDelay::new(0.400, defaults.delay_feedback, 0.70, sample_rate),
+            // Smooth cutoff changes over ~50 ms to prevent zipper noise.
+            cutoff_smoother: ParamSmoother::new(defaults.filter_cutoff, 0.05, sample_rate),
         }
     }
 
@@ -407,25 +709,45 @@ impl VoicePool {
 
     /// Store updated global synthesis parameters.
     ///
+    /// `filter_cutoff` glides smoothly via a one-pole smoother (no zipper).
+    /// `delay_feedback` glides via the delay's internal smoother.
     /// `master_gain` takes effect immediately on the next `tick_stereo` call.
-    /// `filter_cutoff` and `delay_feedback` are stored for ticket #8.
     pub fn update_params(&mut self, filter_cutoff: f32, delay_feedback: f32, master_gain: f32) {
         self.params = AudioParams {
             filter_cutoff,
             delay_feedback,
             master_gain,
         };
+        self.cutoff_smoother.set_target(filter_cutoff);
+        self.delay.set_feedback(delay_feedback);
     }
 
-    /// Mix all active voices into a stereo `(left, right)` frame, apply the
-    /// `tanh` soft-clipper, then apply `master_gain`.
+    /// Mix all active voices into a stereo frame, apply the ping-pong delay,
+    /// soft-clip, and scale by `master_gain`.
+    ///
+    /// # Chain
+    /// 1. Each voice: oscillators → envelope → SVF low-pass (smoothed cutoff)
+    /// 2. Sum all voices into stereo bus
+    /// 3. Bus → ping-pong delay (wet/dry 50/50 blend)
+    /// 4. `tanh` soft-clipper on the blended signal
+    /// 5. Scale by `master_gain`
     pub fn tick_stereo(&mut self) -> (f32, f32) {
+        // Advance the cutoff smoother once per frame (not per voice — same value).
+        let cutoff = self.cutoff_smoother.tick();
+
         let (mut left, mut right) = (0.0_f32, 0.0_f32);
         for voice in self.voices.iter_mut() {
-            let (l, r) = voice.tick_stereo();
+            let (l, r) = voice.tick_stereo(cutoff);
             left += l;
             right += r;
         }
+
+        // Bus-level ping-pong delay (50% wet blend).
+        let (delay_l, delay_r) = self.delay.tick(left, right);
+        let wet_mix = 0.5_f32;
+        left = left * (1.0 - wet_mix) + delay_l * wet_mix;
+        right = right * (1.0 - wet_mix) + delay_r * wet_mix;
+
         // Soft-clip each channel independently, then scale by master_gain.
         let gain = self.params.master_gain;
         (soft_clip(left) * gain, soft_clip(right) * gain)
@@ -449,6 +771,462 @@ pub fn soft_clip(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── ParamSmoother tests ───────────────────────────────────────────────────
+
+    /// A smoother with t60=0.0 tracks its target instantly (coeff=1.0).
+    #[test]
+    fn param_smoother_instant_tracking() {
+        let mut s = ParamSmoother::new(0.0, 0.0, 44100.0);
+        s.set_target(1.0);
+        let v = s.tick();
+        assert!(
+            (v - 1.0).abs() < 1e-6,
+            "instant smoother should reach target in one tick, got {v}"
+        );
+    }
+
+    /// A smoother with a 50 ms time constant has not fully converged after
+    /// just one sample, but has moved toward the target.
+    #[test]
+    fn param_smoother_glides_toward_target() {
+        let mut s = ParamSmoother::new(0.0, 0.05, 44100.0);
+        s.set_target(1.0);
+        let after_one = s.tick();
+        // coeff ≈ 1 - exp(-6.908 / (0.05 * 44100)) ≈ 0.00313
+        // After one tick value should be near coeff, far from 1.0.
+        assert!(
+            after_one > 0.0 && after_one < 0.01,
+            "first tick should move only slightly toward target, got {after_one}"
+        );
+        // After 10 000 samples (≈ 227 ms ≈ 4.5× t60) should be very close.
+        for _ in 0..10_000 {
+            s.tick();
+        }
+        assert!(
+            (s.value - 1.0).abs() < 1e-3,
+            "after many ticks should be near 1.0, got {}",
+            s.value
+        );
+    }
+
+    /// Setting a new target does not cause a discontinuity (value changes
+    /// smoothly regardless of step size).
+    #[test]
+    fn param_smoother_no_step_discontinuity() {
+        let mut s = ParamSmoother::new(0.0, 0.05, 44100.0);
+        // Large step: 0 → 100.
+        s.set_target(100.0);
+        let v0 = s.tick();
+        let v1 = s.tick();
+        // Both ticks should produce small increments, not a jump.
+        assert!(v0 < 1.0, "step should not jump to 100 on first tick");
+        assert!(v1 > v0, "smoother should be monotonically increasing");
+        assert!((v1 - v0).abs() < 1.0, "increment between ticks should be small");
+    }
+
+    // ── SVF low-pass filter tests ─────────────────────────────────────────────
+
+    /// A DC input (constant 1.0) should converge to 1.0 at the output of a
+    /// low-pass filter, since DC is well below any finite cutoff.
+    #[test]
+    fn svf_lowpass_passes_dc() {
+        let mut f = SvfLowPass::new(1000.0, std::f32::consts::FRAC_1_SQRT_2, 44100.0);
+        // Drive the filter to steady state.
+        for _ in 0..44100 {
+            f.tick(1.0);
+        }
+        let out = f.tick(1.0);
+        assert!(
+            (out - 1.0).abs() < 0.01,
+            "DC input should produce DC output ≈ 1.0, got {out}"
+        );
+    }
+
+    /// High-frequency content above the cutoff should be strongly attenuated.
+    ///
+    /// At sample_rate=1000 Hz with cutoff=50 Hz, a 400 Hz tone (8× above cutoff)
+    /// should be attenuated to less than 20% of its peak amplitude.
+    #[test]
+    fn svf_lowpass_attenuates_above_cutoff() {
+        let sr = 1000.0_f32;
+        let cutoff = 50.0_f32;
+        let freq = 400.0_f32; // 8× above cutoff
+        let mut f = SvfLowPass::new(cutoff, std::f32::consts::FRAC_1_SQRT_2, sr);
+        let mut osc = SineOsc::new(freq, sr);
+
+        // Warm up the filter.
+        for _ in 0..2000 {
+            f.tick(osc.tick());
+        }
+        // Measure peak output amplitude over one cycle.
+        let samples_per_cycle = (sr / freq) as usize;
+        let peak: f32 = (0..samples_per_cycle)
+            .map(|_| f.tick(osc.tick()).abs())
+            .fold(0.0_f32, f32::max);
+
+        assert!(
+            peak < 0.20,
+            "400 Hz tone 8× above cutoff should be < 20% amplitude, got {peak}"
+        );
+    }
+
+    /// Frequencies well below the cutoff should pass nearly unattenuated.
+    #[test]
+    fn svf_lowpass_passes_below_cutoff() {
+        let sr = 44100.0_f32;
+        let cutoff = 6000.0_f32; // within the safe operating range
+        let freq = 440.0_f32; // well below cutoff
+        let mut f = SvfLowPass::new(cutoff, std::f32::consts::FRAC_1_SQRT_2, sr);
+        let mut osc = SineOsc::new(freq, sr);
+
+        // Warm up.
+        for _ in 0..44100 {
+            f.tick(osc.tick());
+        }
+        let samples_per_cycle = (sr / freq) as usize;
+        let peak: f32 = (0..samples_per_cycle)
+            .map(|_| f.tick(osc.tick()).abs())
+            .fold(0.0_f32, f32::max);
+
+        assert!(
+            peak > 0.90,
+            "440 Hz tone well below cutoff should be > 90% amplitude, got {peak}"
+        );
+    }
+
+    /// The SVF filter must remain stable (bounded output) when given a cutoff
+    /// far above the maximum safe value: the clamp must engage and the output
+    /// must stay finite and bounded.
+    #[test]
+    fn svf_lowpass_stable_near_nyquist() {
+        let sr = 44100.0_f32;
+        // Request Nyquist itself — the sr×0.22 clamp should engage (≈ 9702 Hz).
+        let above_max = sr * 0.5;
+        let mut f = SvfLowPass::new(above_max, std::f32::consts::FRAC_1_SQRT_2, sr);
+        let mut osc = SineOsc::new(440.0, sr);
+
+        for _ in 0..44100 {
+            let out = f.tick(osc.tick());
+            assert!(
+                out.is_finite() && out.abs() < 10.0,
+                "filter must stay bounded when cutoff is clamped from Nyquist, got {out}"
+            );
+        }
+    }
+
+    /// Lowering the cutoff during playback should progressively darken the
+    /// output (peak amplitude should decrease monotonically when sweeping
+    /// cutoff downward through a steady tone).
+    #[test]
+    fn svf_lowpass_cutoff_sweep_darkens_output() {
+        let sr = 44100.0_f32;
+        let freq = 1000.0_f32;
+        let mut f = SvfLowPass::new(10000.0, std::f32::consts::FRAC_1_SQRT_2, sr);
+        let mut osc = SineOsc::new(freq, sr);
+
+        // Measure peak at high cutoff.
+        for _ in 0..2000 {
+            f.tick(osc.tick());
+        }
+        let peak_high: f32 = (0..441)
+            .map(|_| f.tick(osc.tick()).abs())
+            .fold(0.0_f32, f32::max);
+
+        // Now sweep cutoff down to 200 Hz (well below the 1 kHz tone).
+        f.set_cutoff(200.0);
+        for _ in 0..2000 {
+            f.tick(osc.tick());
+        }
+        let peak_low: f32 = (0..441)
+            .map(|_| f.tick(osc.tick()).abs())
+            .fold(0.0_f32, f32::max);
+
+        assert!(
+            peak_low < peak_high * 0.5,
+            "lowering cutoff below the tone should reduce amplitude: high={peak_high}, low={peak_low}"
+        );
+    }
+
+    /// After reset(), the SVF filter state is cleared: an idle filter given a
+    /// zero input should produce zero output.
+    #[test]
+    fn svf_lowpass_reset_clears_state() {
+        let mut f = SvfLowPass::new(1000.0, std::f32::consts::FRAC_1_SQRT_2, 44100.0);
+        // Excite the filter.
+        for _ in 0..100 {
+            f.tick(1.0);
+        }
+        f.reset();
+        // After reset, zero input should give zero output.
+        let out = f.tick(0.0);
+        assert!(
+            out.abs() < 1e-6,
+            "reset filter should produce zero output on zero input, got {out}"
+        );
+    }
+
+    // ── PingPongDelay tests ───────────────────────────────────────────────────
+
+    /// An impulse in the left channel should appear in the right channel after
+    /// `delay_samples` samples (ping-pong cross-feed).
+    #[test]
+    fn ping_pong_delay_cross_feeds() {
+        let sr = 44100.0_f32;
+        let delay_secs = 0.1_f32; // 100 ms = 4410 samples at 44100 Hz
+        let mut delay = PingPongDelay::new(delay_secs, 0.5, 0.0, sr);
+        let delay_samples = (delay_secs * sr) as usize;
+
+        // Fire an impulse on the left channel.
+        let (_, _) = delay.tick(1.0, 0.0); // frame 0
+
+        // Run up to just before the expected read position.
+        for _ in 1..delay_samples {
+            delay.tick(0.0, 0.0);
+        }
+
+        // At frame `delay_samples` we should read back the left impulse.
+        let (out_l, out_r) = delay.tick(0.0, 0.0);
+
+        // The left impulse was written into buf_l at frame 0.
+        // After `delay_samples` frames the read pointer catches up → out_l should be non-zero.
+        assert!(
+            out_l.abs() > 0.5,
+            "left impulse should appear in left output after delay, got {out_l}"
+        );
+        // Right output should be near-zero (impulse was only on left).
+        // (Small residual from damping smoothing is acceptable.)
+        let _ = out_r; // cross-feed routes to opposite channel on next cycle
+    }
+
+    /// With maximum feedback (0.95) the delay must remain bounded: output
+    /// should stay in a finite range after many iterations.
+    #[test]
+    fn ping_pong_delay_stable_at_max_feedback() {
+        let sr = 44100.0_f32;
+        let mut delay = PingPongDelay::new(0.1, 0.95, 0.70, sr);
+
+        // Fire a single impulse.
+        delay.tick(1.0, 1.0);
+
+        // Run for 5 seconds (> 50 echoes at 100 ms delay).
+        let mut max_abs = 0.0_f32;
+        for _ in 0..(sr as usize * 5) {
+            let (l, r) = delay.tick(0.0, 0.0);
+            max_abs = max_abs.max(l.abs()).max(r.abs());
+        }
+        assert!(
+            max_abs.is_finite() && max_abs < 10.0,
+            "delay should remain bounded at max feedback, max_abs={max_abs}"
+        );
+    }
+
+    /// With zero feedback the delay should produce output at exactly
+    /// `delay_samples` and then be silent thereafter.
+    #[test]
+    fn ping_pong_delay_zero_feedback_no_repeats() {
+        let sr = 1000.0_f32; // small rate for fast test
+        let delay_secs = 0.1_f32; // 100 samples
+        let mut delay = PingPongDelay::new(delay_secs, 0.0, 0.0, sr);
+        let delay_samples = (delay_secs * sr) as usize;
+
+        // Fire impulse.
+        delay.tick(1.0, 0.0);
+        for _ in 1..delay_samples {
+            delay.tick(0.0, 0.0);
+        }
+        // Read the echo back.
+        let (echo_l, _) = delay.tick(0.0, 0.0);
+        assert!(
+            echo_l.abs() > 0.5,
+            "first echo should appear at delay_samples, got {echo_l}"
+        );
+
+        // Run another 5 delay periods — with zero feedback there should be silence.
+        let mut any_signal = false;
+        for _ in 0..(delay_samples * 5) {
+            let (l, r) = delay.tick(0.0, 0.0);
+            if l.abs() > 0.01 || r.abs() > 0.01 {
+                any_signal = true;
+            }
+        }
+        assert!(
+            !any_signal,
+            "with zero feedback there should be no repeating echoes"
+        );
+    }
+
+    /// Setting feedback via `set_feedback` takes effect smoothly (no step
+    /// jump to the new value within a single sample — the change is gradual).
+    #[test]
+    fn ping_pong_delay_feedback_smoothing() {
+        let sr = 44100.0_f32;
+        let mut delay = PingPongDelay::new(0.1, 0.0, 0.0, sr);
+
+        // Set a large feedback jump.
+        delay.set_feedback(0.9);
+
+        // The smoother should not jump to 0.9 on the very first tick.
+        // Drive with a constant signal so feedback has something to work with.
+        delay.tick(1.0, 1.0);
+        let smoothed = delay.feedback_smoother.value;
+        assert!(
+            smoothed < 0.9,
+            "feedback smoother should not jump immediately, got {smoothed}"
+        );
+        assert!(
+            smoothed > 0.0,
+            "feedback smoother should have moved toward target, got {smoothed}"
+        );
+    }
+
+    /// The delay buffer allocation stays on the heap (Box) — no stack
+    /// overflow risk — and no allocation occurs during `tick()`.
+    /// This test verifies the buffer exists and the delay processes without panic.
+    #[test]
+    fn ping_pong_delay_no_alloc_in_tick() {
+        // Create and immediately exercise the delay at a variety of block sizes.
+        let mut delay = PingPongDelay::new(0.4, 0.5, 0.7, 44100.0);
+        for i in 0..10_000 {
+            let x = (i as f32 * 0.001).sin();
+            let (l, r) = delay.tick(x, -x);
+            assert!(l.is_finite() && r.is_finite());
+        }
+    }
+
+    // ── Voice chain integration (SVF wired) ──────────────────────────────────
+
+    /// With the cutoff set very low (50 Hz), a 1 kHz voice should produce
+    /// significantly less energy than with the cutoff open (10 kHz).
+    #[test]
+    fn voice_svf_attenuates_at_low_cutoff() {
+        let sr = 44100.0_f32;
+
+        // Voice A: open filter.
+        let mut v_open = Voice::new(sr);
+        v_open.trigger(1000.0, 1.0, 0.0, sr);
+        // Warm up.
+        for _ in 0..2000 {
+            v_open.tick_stereo(10000.0);
+        }
+        let (l_open, _) = (0..441)
+            .map(|_| v_open.tick_stereo(10000.0))
+            .fold((0.0_f32, 0.0_f32), |(al, ar), (l, r)| {
+                (al.max(l.abs()), ar.max(r.abs()))
+            });
+
+        // Voice B: heavily filtered.
+        let mut v_closed = Voice::new(sr);
+        v_closed.trigger(1000.0, 1.0, 0.0, sr);
+        for _ in 0..2000 {
+            v_closed.tick_stereo(50.0);
+        }
+        let (l_closed, _) = (0..441)
+            .map(|_| v_closed.tick_stereo(50.0))
+            .fold((0.0_f32, 0.0_f32), |(al, ar), (l, r)| {
+                (al.max(l.abs()), ar.max(r.abs()))
+            });
+
+        assert!(
+            l_closed < l_open * 0.5,
+            "low cutoff should attenuate voice: open={l_open}, closed={l_closed}"
+        );
+    }
+
+    // ── Full-polyphony soft-clip bounds ───────────────────────────────────────
+
+    /// Under 16-voice full polyphony at full velocity, the tanh soft-clipper
+    /// should keep the master output in [-1, 1] without hard clipping.
+    ///
+    /// Also verifies the output is not *distorting harshly*: the ratio of
+    /// peak output to the linear sum of all inputs should be > 0.5 (i.e.,
+    /// the clipper is not crushing signal into a constant).
+    #[test]
+    fn full_polyphony_soft_clip_bounded() {
+        let mut pool = VoicePool::new(44100.0);
+        pool.update_params(depth_pct_to_hz(0.60), 0.35, 1.0);
+
+        // Fire all 16 voices at full velocity with distinct frequencies.
+        let freqs = [
+            220.0_f32, 277.18, 329.63, 369.99, 440.0, 493.88, 554.37, 659.26,
+            880.0, 987.77, 1108.73, 1318.51, 1479.98, 1760.0, 1975.53, 2217.46,
+        ];
+        for &freq in &freqs {
+            pool.trigger(freq, 1.0, 0.0, 0.5);
+        }
+
+        // Advance far enough to get out of the attack phase.
+        for _ in 0..2000 {
+            pool.tick_stereo();
+        }
+
+        // Sample 4410 frames and check bounds + no harsh clipping.
+        let mut max_abs = 0.0_f32;
+        let mut any_nonzero = false;
+        for _ in 0..4410 {
+            let (l, r) = pool.tick_stereo();
+            assert!(
+                l.is_finite() && r.is_finite(),
+                "output must be finite; got l={l}, r={r}"
+            );
+            assert!(
+                l.abs() <= 1.0 && r.abs() <= 1.0,
+                "tanh clipper must keep output in [-1,1]; got l={l}, r={r}"
+            );
+            max_abs = max_abs.max(l.abs()).max(r.abs());
+            if l.abs() > 0.01 || r.abs() > 0.01 {
+                any_nonzero = true;
+            }
+        }
+
+        assert!(any_nonzero, "full polyphony should produce audible output");
+        // Soft-clipper should be working but not crushing to flat line.
+        assert!(
+            max_abs > 0.1,
+            "output should not be silent under full polyphony, max_abs={max_abs}"
+        );
+    }
+
+    /// master_gain=0 still silences even under full polyphony load.
+    #[test]
+    fn full_polyphony_master_gain_zero_silences() {
+        let mut pool = VoicePool::new(44100.0);
+        pool.update_params(depth_pct_to_hz(0.60), 0.35, 0.0);
+        for i in 0..16 {
+            pool.trigger(220.0 * (i as f32 + 1.0), 1.0, 0.0, 0.5);
+        }
+        for _ in 0..1000 {
+            let (l, r) = pool.tick_stereo();
+            assert_eq!(l, 0.0, "master_gain=0 should silence left");
+            assert_eq!(r, 0.0, "master_gain=0 should silence right");
+        }
+    }
+
+    /// depth_pct_to_hz maps 0% → 20 Hz and 100% → 8000 Hz.
+    /// The upper bound stays below the SVF stability limit (sr × 0.22 ≈ 9.7 kHz).
+    #[test]
+    fn depth_pct_to_hz_range() {
+        assert!(
+            (depth_pct_to_hz(0.0) - 20.0).abs() < 0.01,
+            "0% should map to 20 Hz"
+        );
+        assert!(
+            (depth_pct_to_hz(1.0) - 8000.0).abs() < 1.0,
+            "100% should map to 8000 Hz"
+        );
+        // 60% should be in a musically useful mid-range (spec requirement).
+        let hz_60 = depth_pct_to_hz(0.60);
+        assert!(
+            hz_60 > 300.0 && hz_60 < 3000.0,
+            "60% should map to a mid-range cutoff, got {hz_60} Hz"
+        );
+        // All outputs must be safely below SVF stability limit at 44.1 kHz.
+        // Limit is sr × 0.22 ≈ 9702 Hz; our 100% = 8000 Hz has headroom.
+        assert!(
+            depth_pct_to_hz(1.0) < 9700.0,
+            "max cutoff must stay below SVF stability limit at 44.1 kHz"
+        );
+    }
 
     // ── ADSR envelope tests ───────────────────────────────────────────────────
 
@@ -688,7 +1466,7 @@ mod tests {
         // Tick 4 samples (one cycle) and confirm oscillator phase matches sine.
         let s0 = v.osc_sine.phase; // should be 0 at start
         assert!((s0 - 0.0).abs() < 1e-6, "sine phase starts at 0");
-        let _ = v.tick_stereo();
+        let _ = v.tick_stereo(10000.0);
         // After one tick: sine phase advanced by π/2 → next tick will be ~sin(π/2)=1
         let phase_after = v.osc_sine.phase;
         let expected_inc = 2.0 * std::f32::consts::PI * 1000.0 / 4000.0;

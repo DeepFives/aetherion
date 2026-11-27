@@ -4,6 +4,7 @@ mod audio;
 mod physics;
 mod state;
 
+use audio::dsp::depth_pct_to_hz;
 use physics::{Canvas, NodeKind, EMITTER_HUE, NODE_RADIUS, RESONATOR_HUE};
 use state::AudioCommand;
 
@@ -84,8 +85,10 @@ async fn main() {
     let _stream = audio::start_audio_stream(consumer);
 
     // Push initial parameters so the audio thread has them from the first frame.
+    // Depth 60% → depth_pct_to_hz(0.60) ≈ 1262 Hz (spec: "60% default").
+    // Space 35% → 0.35 feedback (spec: "35% default").
     let _ = producer.push(AudioCommand::UpdateParams {
-        filter_cutoff: 2000.0,
+        filter_cutoff: depth_pct_to_hz(0.60),
         delay_feedback: 0.35,
         master_gain: 0.7,
     });

@@ -17,13 +17,13 @@ pub enum AudioCommand {
     },
     /// Update global synthesis parameters.
     ///
-    /// The SVF filter and ping-pong delay are not yet built (ticket #8);
-    /// `filter_cutoff` and `delay_feedback` are stored and carried but not yet
-    /// applied to audio.  `master_gain` is applied immediately.
+    /// All three parameters are live: `filter_cutoff` drives the per-voice
+    /// SVF low-pass (Depth slider); `delay_feedback` drives the stereo
+    /// ping-pong delay (Space slider); `master_gain` scales the final output.
     UpdateParams {
-        /// SVF low-pass cutoff frequency in Hz — stored, applied in ticket #8.
+        /// SVF low-pass cutoff frequency in Hz (Depth slider).
         filter_cutoff: f32,
-        /// Ping-pong delay feedback 0.0–1.0 — stored, applied in ticket #8.
+        /// Ping-pong delay feedback 0.0–1.0 (Space slider).
         delay_feedback: f32,
         /// Master output gain scalar (applied to every output frame).
         master_gain: f32,
