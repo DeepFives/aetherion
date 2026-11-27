@@ -68,6 +68,25 @@
           );
       };
 
+      packages = forEachSupportedSystem (
+        { pkgs, system }:
+        {
+          default = pkgs.rustPlatform.buildRustPackage {
+            pname = "aetherion";
+            version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package.version;
+            src = ./.;
+
+            cargoLock.lockFile = ./Cargo.lock;
+
+            # pkg-config is needed to locate native libs at build time
+            nativeBuildInputs = [ pkgs.pkg-config ];
+
+            # Graphics and audio libraries (Linux-only; noop on Darwin via nativeLibs guard)
+            buildInputs = nativeLibs pkgs;
+          };
+        }
+      );
+
       devShells = forEachSupportedSystem (
         { pkgs, system }:
         {
