@@ -12,23 +12,27 @@ Canonical domain language. Terms here are binding for code, UI copy, and docs; w
 
 **Resonator** — Node kind 2 (teal/violet). Silent until struck. On being struck: plays its assigned note and emits a secondary ripple. Inactive for ~350 ms after triggering (cooldown).
 
-**Sub-Anchor** — Node kind 3 (deep indigo). Low-octave drone/swell triggered only by high-energy wave intersections.
+**Sub-Anchor** — Node kind 3 (deep indigo). Low-octave drone/swell triggered only by wave intersections whose amplitude at the node exceeds a fixed threshold constant (Round 2, Q2).
 
 **Ripple** — An expanding circular wavefront, tracked as `(origin, radius, max_radius, amplitude, hue)`. Decays naturally.
 
 **Wavefront** — The leading edge of a ripple; the thing that strikes nodes.
 
-**Wave Grid** — The 2D heightfield simulation grid underlying ripple propagation, fed to the GLSL water shader.
+**Wave Grid** — The 2D heightfield simulation grid underlying ripple propagation (200×112 cells, Round 2, Q4), fed to the GLSL water shader.
+
+**Strike** — A wavefront crossing a node's position. A node reacts at most once per ring pass; a boundary-reflected ring may strike again on its return pass (Round 2, Q1; ADR 0004).
 
 **Beat interval** — A Pulse Emitter's period between primary ripple emissions (1.5–4.0 s nominal).
 
 **Pulse Tempo** — HUD slider; a global multiplier applied to every emitter's beat interval (Round 1, Q4).
 
+**Constellation** — A built-in starter arrangement of nodes: *Orbital Sonar* (one slow emitter in a ring of resonators), *Tidal Polyrhythm* (three emitters at coprime intervals interleaved with resonators), *Deep Trench* (sparse, dominated by a Sub-Anchor drone) (Round 2, Q6).
+
 ## Music & audio
 
 **Scale** — The active pitch set all node pitches quantize to: D Minor Pentatonic (default), C Lydian, F# Hirajoshi, A Dorian.
 
-**Assigned note** — A resonator's pitch within the active scale; stepped with the scroll wheel.
+**Assigned note** — A resonator's pitch within the active scale. On spawn it derives from the node's vertical position (higher on canvas = higher degree); the scroll wheel then steps it across roughly two octaves (Round 2, Q3).
 
 **Voice** — One of 16 polyphonic synthesizer channels on the audio thread: dual detuned oscillators → ADSR → state-variable low-pass → stereo bus.
 
