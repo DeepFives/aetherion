@@ -1,17 +1,32 @@
 /// Commands the main thread sends to the audio thread via the rtrb ring buffer.
 ///
 /// Per the GLOSSARY and ADR-0001: `TriggerNote` and `UpdateParams` are the two
-/// variants. This ticket only delivers `TriggerNote`; `UpdateParams` is deferred.
+/// variants that form the complete command surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AudioCommand {
     /// Ask the audio thread to start a new voice at the given frequency and velocity.
-    ///
-    /// Fields deliberately minimal for this tracer-bullet ticket.
     TriggerNote {
         /// Frequency in Hz.
         freq_hz: f32,
         /// Normalised velocity 0.0–1.0.
         velocity: f32,
+        /// Stereo pan position −1.0 (hard left) … 0.0 (centre) … +1.0 (hard right).
+        pan: f32,
+        /// Oscillator character 0.0 (pure sine) … 1.0 (pure triangle).
+        timbre: f32,
+    },
+    /// Update global synthesis parameters.
+    ///
+    /// The SVF filter and ping-pong delay are not yet built (ticket #8);
+    /// `filter_cutoff` and `delay_feedback` are stored and carried but not yet
+    /// applied to audio.  `master_gain` is applied immediately.
+    UpdateParams {
+        /// SVF low-pass cutoff frequency in Hz — stored, applied in ticket #8.
+        filter_cutoff: f32,
+        /// Ping-pong delay feedback 0.0–1.0 — stored, applied in ticket #8.
+        delay_feedback: f32,
+        /// Master output gain scalar (applied to every output frame).
+        master_gain: f32,
     },
 }
 
@@ -19,18 +34,50 @@ pub enum AudioCommand {
 mod tests {
     use super::*;
 
-    /// AudioCommand::TriggerNote carries freq_hz and velocity.
+    /// AudioCommand::TriggerNote carries all four fields: freq_hz, velocity, pan, timbre.
     #[test]
     fn trigger_note_stores_fields() {
         let cmd = AudioCommand::TriggerNote {
             freq_hz: 440.0,
             velocity: 0.8,
+            pan: -0.5,
+            timbre: 0.3,
         };
         match cmd {
-            AudioCommand::TriggerNote { freq_hz, velocity } => {
+            AudioCommand::TriggerNote {
+                freq_hz,
+                velocity,
+                pan,
+                timbre,
+            } => {
                 assert_eq!(freq_hz, 440.0_f32);
                 assert_eq!(velocity, 0.8_f32);
+                assert_eq!(pan, -0.5_f32);
+                assert_eq!(timbre, 0.3_f32);
             }
+            _ => panic!("wrong variant"),
+        }
+    }
+
+    /// AudioCommand::UpdateParams carries filter_cutoff, delay_feedback, master_gain.
+    #[test]
+    fn update_params_stores_fields() {
+        let cmd = AudioCommand::UpdateParams {
+            filter_cutoff: 800.0,
+            delay_feedback: 0.4,
+            master_gain: 0.75,
+        };
+        match cmd {
+            AudioCommand::UpdateParams {
+                filter_cutoff,
+                delay_feedback,
+                master_gain,
+            } => {
+                assert_eq!(filter_cutoff, 800.0_f32);
+                assert_eq!(delay_feedback, 0.4_f32);
+                assert_eq!(master_gain, 0.75_f32);
+            }
+            _ => panic!("wrong variant"),
         }
     }
 
@@ -41,9 +88,19 @@ mod tests {
         let cmd = AudioCommand::TriggerNote {
             freq_hz: 220.0,
             velocity: 0.5,
+            pan: 0.0,
+            timbre: 0.0,
         };
         let _copy = cmd; // implicit copy
         let _ = cmd; // original still usable
+
+        let params = AudioCommand::UpdateParams {
+            filter_cutoff: 1000.0,
+            delay_feedback: 0.5,
+            master_gain: 1.0,
+        };
+        let _params_copy = params;
+        let _ = params;
     }
 
     /// ring buffer drop-on-full: when the rtrb producer is full, push returns
@@ -59,14 +116,20 @@ mod tests {
         let first = AudioCommand::TriggerNote {
             freq_hz: 100.0,
             velocity: 1.0,
+            pan: 0.0,
+            timbre: 0.0,
         };
         let second = AudioCommand::TriggerNote {
             freq_hz: 200.0,
             velocity: 1.0,
+            pan: 0.0,
+            timbre: 0.0,
         };
         let dropped = AudioCommand::TriggerNote {
             freq_hz: 300.0,
             velocity: 1.0,
+            pan: 0.0,
+            timbre: 0.0,
         };
 
         // Fill the ring.

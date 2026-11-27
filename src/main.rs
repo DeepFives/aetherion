@@ -38,17 +38,33 @@ async fn main() {
     // Returns None on headless systems; audio is then silently absent.
     let _stream = audio::start_audio_stream(consumer);
 
+    // Push initial parameters so the audio thread has them from the first frame.
+    // These match the HUD defaults from the GLOSSARY (Depth 60% ≈ 2000 Hz,
+    // Space 35% feedback, master gain 1.0).
+    let _ = producer.push(AudioCommand::UpdateParams {
+        filter_cutoff: 2000.0,
+        delay_feedback: 0.35,
+        master_gain: 1.0,
+    });
+
     // ── A major chord: A4, C#5, E5 ─────────────────────────────────────────
-    // These are the frequencies triggered when Space is pressed.
-    const CHORD: &[f32] = &[440.0, 554.37, 659.25];
+    // Frequencies and pan positions (left → centre → right) so panning is
+    // audible: root left, third centre, fifth right.
+    const CHORD: &[(f32, f32)] = &[
+        (440.0, -0.6),   // A4  — left
+        (554.37, 0.0),   // C#5 — centre
+        (659.25, 0.6),   // E5  — right
+    ];
 
     loop {
         // ── Input ──────────────────────────────────────────────────────────
         if is_key_pressed(KeyCode::Space) {
-            for &freq_hz in CHORD {
+            for &(freq_hz, pan) in CHORD {
                 let cmd = AudioCommand::TriggerNote {
                     freq_hz,
                     velocity: 0.6,
+                    pan,
+                    timbre: 0.3, // slight triangle blend for warmth
                 };
                 // ADR-0001: drop newest on full ring (ignore Err).
                 let _ = producer.push(cmd);

@@ -41,19 +41,38 @@ pub fn start_audio_stream(mut consumer: Consumer<AudioCommand>) -> Option<Stream
                 // Drain all pending commands from the ring buffer.
                 while let Ok(cmd) = consumer.pop() {
                     match cmd {
-                        AudioCommand::TriggerNote { freq_hz, velocity } => {
-                            pool.trigger(freq_hz, velocity);
+                        AudioCommand::TriggerNote {
+                            freq_hz,
+                            velocity,
+                            pan,
+                            timbre,
+                        } => {
+                            pool.trigger(freq_hz, velocity, pan, timbre);
+                        }
+                        AudioCommand::UpdateParams {
+                            filter_cutoff,
+                            delay_feedback,
+                            master_gain,
+                        } => {
+                            pool.update_params(filter_cutoff, delay_feedback, master_gain);
                         }
                     }
                 }
 
-                // Fill the output buffer.
-                // `data` is interleaved; write the same mono signal to all channels.
+                // Fill the output buffer (stereo interleaved: L R L R …).
                 let frames = data.len() / channels;
                 for frame_idx in 0..frames {
-                    let sample = pool.tick();
-                    for ch in 0..channels {
-                        data[frame_idx * channels + ch] = sample;
+                    let (left, right) = pool.tick_stereo();
+                    if channels >= 2 {
+                        data[frame_idx * channels] = left;
+                        data[frame_idx * channels + 1] = right;
+                        // Any extra channels (surround) get silence.
+                        for ch in 2..channels {
+                            data[frame_idx * channels + ch] = 0.0;
+                        }
+                    } else {
+                        // Mono fallback: mix both sides.
+                        data[frame_idx] = (left + right) * 0.5;
                     }
                 }
             },
