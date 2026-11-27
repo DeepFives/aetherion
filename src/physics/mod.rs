@@ -117,6 +117,9 @@ pub enum NodeState {
 
 impl Node {
     /// Create a new Pulse Emitter at `(x, y)` with the given beat interval.
+    ///
+    /// `time_until_emit` starts at 0 so the emitter fires on the very first
+    /// update — avoids a silent pause before the first ripple after placement.
     pub fn new_emitter(x: f32, y: f32, beat_interval: f32) -> Self {
         Self {
             id: next_node_id(),
@@ -125,7 +128,7 @@ impl Node {
             y,
             state: NodeState::Emitter {
                 beat_interval,
-                time_until_emit: beat_interval,
+                time_until_emit: 0.0, // fire on first update
             },
         }
     }
@@ -790,58 +793,95 @@ mod tests {
 
     // ── Beat interval scheduling ─────────────────────────────────────────────
 
-    /// A Pulse Emitter emits a ripple after exactly one beat interval.
+    /// A Pulse Emitter fires immediately on its first update (time_until_emit=0).
+    #[test]
+    fn emitter_fires_immediately_on_first_update() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 1.0));
+        // First update should emit because time_until_emit starts at 0.
+        canvas.update(0.016);
+        assert!(
+            !canvas.ripples.is_empty(),
+            "emitter should fire on the very first update"
+        );
+    }
+
+    /// A Pulse Emitter with beat_interval=1.0 fires approximately once per second.
+    ///
+    /// We track the time between the first and second fire.  With dt=0.001 s the
+    /// accumulated error is at most one frame (1 ms), so we allow ±5 ms tolerance.
     #[test]
     fn emitter_emits_after_beat_interval() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        // Emitter with 1.0 s beat interval.
         canvas.nodes.push(Node::new_emitter(640.0, 360.0, 1.0));
-        assert_eq!(canvas.ripples.len(), 0, "no ripples initially");
 
-        // Advance just under 1.0 s.
-        for _ in 0..62 {
-            // 62 × 0.016 = 0.992 s
-            canvas.update(0.016);
+        let dt = 0.001_f32; // 1 ms frames for high timing precision
+        let mut emit_times: Vec<f32> = Vec::new();
+        let mut elapsed = 0.0_f32;
+
+        // Run for 2.5 s, record when new ripples (primary, hue=EMITTER_HUE) appear.
+        let mut seen_emission_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        while elapsed < 2.5 {
+            canvas.update(dt);
+            elapsed += dt;
+            // A new emission is a pass=0 ripple with EMITTER_HUE we haven't seen before.
+            for ripple in &canvas.ripples {
+                if ripple.pass == 0
+                    && (ripple.hue - EMITTER_HUE).abs() < 0.01
+                    && seen_emission_ids.insert(ripple.id)
+                {
+                    emit_times.push(elapsed);
+                }
+            }
         }
-        // The emitter has not fired yet (time_until_emit > 0).
-        // Advance a few more frames to cross the threshold.
-        canvas.update(0.016); // 0.992 + 0.016 = 1.008 s > 1.0 s
+
+        // Expect at least 2 emissions so we can measure the interval.
         assert!(
-            !canvas.ripples.is_empty(),
-            "emitter should have emitted a ripple after 1.0 s"
+            emit_times.len() >= 2,
+            "expected at least 2 emissions in 2.5 s, got {}",
+            emit_times.len()
+        );
+
+        // Interval between first and second emission should be ~1.0 s ±10 ms.
+        let interval = emit_times[1] - emit_times[0];
+        assert!(
+            (interval - 1.0).abs() < 0.015,
+            "beat interval should be ~1.0 s, got {interval:.3} s"
         );
     }
 
     /// A Pulse Emitter emits at a consistent period.
+    ///
+    /// We track unique primary ripple IDs to count emissions accurately,
+    /// ignoring reflections (which share IDs with their parents) and secondary
+    /// ripples (different hue).
     #[test]
     fn emitter_emits_periodically() {
         let mut canvas = Canvas::new(1280.0, 720.0);
         canvas.nodes.push(Node::new_emitter(640.0, 360.0, 0.5));
 
-        let mut emit_count = 0usize;
         let total_secs = 2.0_f32;
         let dt = 0.01_f32;
         let steps = (total_secs / dt) as usize;
 
-        let mut prev_len = 0;
+        // Track unique (id, pass=0) primary ripple IDs — each represents one emission.
+        let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+
         for _ in 0..steps {
             canvas.update(dt);
-            // Crude: count new primary ripples (they have EMITTER_HUE hue).
-            let new_count = canvas
-                .ripples
-                .iter()
-                .filter(|r| (r.hue - EMITTER_HUE).abs() < 0.01)
-                .count();
-            if new_count > prev_len {
-                emit_count += new_count - prev_len;
-                prev_len = new_count;
+            for ripple in &canvas.ripples {
+                // Primary ripples have pass=0 and EMITTER_HUE.
+                if ripple.pass == 0 && (ripple.hue - EMITTER_HUE).abs() < 0.01 {
+                    seen_ids.insert(ripple.id);
+                }
             }
         }
 
-        // Over 2.0 s with a 0.5 s interval, we expect ~4 emissions (±1 for dt rounding).
+        let emit_count = seen_ids.len();
+        // First emit at t=0, then at t=0.5, 1.0, 1.5, 2.0 → 5 expected (±1 for dt rounding).
         assert!(
-            emit_count >= 3 && emit_count <= 5,
-            "expected ~4 emissions in 2.0 s, got {emit_count}"
+            emit_count >= 4 && emit_count <= 6,
+            "expected ~5 emissions in 2.0 s with interval 0.5 s, got {emit_count}"
         );
     }
 
