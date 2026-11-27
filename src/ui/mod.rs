@@ -1,4 +1,4 @@
-//! UI module — GLSL water shader material and future HUD helpers.
+//! UI module — GLSL water shader material and HUD bar.
 //!
 //! The water material wraps macroquad's `load_material` API (ADR-0003) and
 //! owns the uniform contract with the wave grid.
@@ -14,6 +14,8 @@
 //!
 //! Height encoding:  `h ∈ [-max_height, max_height]` → `R_byte = (h/max_height + 1) / 2 * 255`.
 //! The shader decodes as `h_norm = R * 2 - 1` where `R` ∈ [0, 1].
+
+pub mod hud;
 
 use macroquad::prelude::*;
 

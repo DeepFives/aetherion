@@ -14,6 +14,9 @@ use physics::{
     SUB_ANCHOR_HUE,
 };
 use state::AudioCommand;
+use ui::hud::{
+    HudState, SliderId, HUD_BG_ALPHA, HUD_PADDING, SLIDER_TRACK_HEIGHT,
+};
 
 /// Background colour: deep-space pitch black (`#04070D`) from the visual spec.
 pub const BACKGROUND: Color = Color::from_hex(0x04070D);
@@ -81,6 +84,139 @@ fn pack_grid_to_rgba8(grid: &WaveGrid, buf: &mut Vec<u8>, max_h: f32) {
     }
 }
 
+// ── HUD colours ───────────────────────────────────────────────────────────────
+
+/// HUD background: near-black with slight blue tint, semi-transparent.
+const HUD_BG: Color = Color::new(0.04, 0.06, 0.10, HUD_BG_ALPHA);
+
+/// Label colour for inactive/dimmed text.
+const HUD_DIM: Color = Color::new(0.35, 0.40, 0.50, 1.0);
+
+/// Label colour for active/highlighted items.
+const HUD_ACTIVE: Color = Color::new(0.85, 0.95, 1.0, 1.0);
+
+/// Accent colour for slider fill (cyan).
+const HUD_ACCENT: Color = Color::new(0.20, 0.80, 0.90, 1.0);
+
+/// Slider track background.
+const HUD_TRACK: Color = Color::new(0.15, 0.18, 0.22, 1.0);
+
+/// Separator / border colour.
+const HUD_BORDER: Color = Color::new(0.10, 0.14, 0.20, 1.0);
+
+/// Draw the full HUD bar using macroquad primitives.
+///
+/// This function is intentionally separate from the logic layer (`HudState`)
+/// so that the geometry/state can be unit-tested without a window.
+#[allow(clippy::too_many_arguments)]
+fn draw_hud(
+    hud: &HudState,
+    active_kind: NodeKind,
+    scale_name: &str,
+    paused: bool,
+    constellation_idx: usize,
+    screen_w: f32,
+    screen_h: f32,
+) {
+    let bar_top = hud.bar_top(screen_h);
+    let bar_h = hud.bar_height();
+
+    // ── Background rectangle (square corners, spec §4C) ──────────────────────
+    draw_rectangle(0.0, bar_top, screen_w, bar_h, HUD_BG);
+    // Top border line.
+    draw_line(0.0, bar_top, screen_w, bar_top, 1.0, HUD_BORDER);
+
+    // ── Row 1: Node selector + Scale selector + PAUSED tag ───────────────────
+    let row_y = hud.row_node_y(screen_h);
+
+    // Node selector: three segments.
+    let segs = hud.node_selector_rects(screen_w, screen_h);
+    let labels = ["[1] Emitter", "[2] Resonator", "[3] Sub"];
+    let kinds = [NodeKind::PulseEmitter, NodeKind::Resonator, NodeKind::SubAnchor];
+    for ((x, _w, _kind), (label, kind)) in segs.iter().zip(labels.iter().zip(kinds.iter())) {
+        let col = if active_kind == *kind { HUD_ACTIVE } else { HUD_DIM };
+        draw_text(label, *x, row_y, 16.0, col);
+    }
+
+    // Scale selector: "< {name} >" centred in the middle band (expanded or not).
+    let (sx, sy, sw, _) = hud.scale_selector_rect(screen_w, screen_h);
+    let scale_label = format!("< {scale_name} >");
+    // Approximate centre (macroquad has no measure_text in all versions).
+    let approx_w = scale_label.len() as f32 * 7.5;
+    let scale_text_x = sx + (sw - approx_w) / 2.0;
+    draw_text(&scale_label, scale_text_x, sy + 16.0, 16.0, HUD_ACTIVE);
+
+    // PAUSED tag — right side of the first row.
+    if paused {
+        let paused_x = screen_w - 80.0;
+        draw_text("PAUSED", paused_x, row_y, 16.0, YELLOW);
+    }
+
+    if !hud.expanded {
+        return;
+    }
+
+    // ── Row 2: Three sliders ──────────────────────────────────────────────────
+    let slider_data: [(SliderId, &str, f32); 3] = [
+        (SliderId::Depth, "Depth (Filter)", hud.depth_pct),
+        (SliderId::Space, "Space (Delay)", hud.space_pct),
+        (SliderId::PulseTempo, "Pulse Tempo", hud.pulse_tempo_pct),
+    ];
+
+    for (id, label, pct) in &slider_data {
+        let (tx, ty, tw) = hud.slider_track_rect(*id, screen_w, screen_h);
+        let label_y = hud.row_slider_y(screen_h);
+
+        // Label.
+        draw_text(label, tx, label_y, 13.0, HUD_DIM);
+
+        // Track background (square corners).
+        draw_rectangle(tx, ty, tw, SLIDER_TRACK_HEIGHT, HUD_TRACK);
+
+        // Fill.
+        let fill_w = (tw * pct).max(0.0);
+        draw_rectangle(tx, ty, fill_w, SLIDER_TRACK_HEIGHT, HUD_ACCENT);
+
+        // Thumb — a small brighter square.
+        let thumb_x = tx + fill_w - 3.0;
+        draw_rectangle(thumb_x, ty - 2.0, 6.0, SLIDER_TRACK_HEIGHT + 4.0, HUD_ACTIVE);
+
+        // Value label.
+        let val_str = match id {
+            SliderId::PulseTempo => format!("{:.2}×", hud.pulse_tempo_multiplier()),
+            _ => format!("{:.0}%", pct * 100.0),
+        };
+        draw_text(&val_str, tx + tw + 6.0, ty + 8.0, 12.0, HUD_DIM);
+    }
+
+    // ── Row 3: Constellation loader ───────────────────────────────────────────
+    for (i, cdef) in ALL_CONSTELLATIONS.iter().enumerate() {
+        let (bx, by, bw, bh) =
+            hud.constellation_button_rect(i, ALL_CONSTELLATIONS.len(), screen_w, screen_h);
+
+        // Button background — highlight the active constellation.
+        let is_active = i == constellation_idx;
+        let bg = if is_active {
+            Color::new(0.10, 0.20, 0.30, 1.0)
+        } else {
+            Color::new(0.06, 0.08, 0.12, 1.0)
+        };
+        draw_rectangle(bx, by, bw, bh, bg);
+        draw_rectangle_lines(bx, by, bw, bh, 1.0, HUD_BORDER);
+
+        // Name label.
+        let col = if is_active { HUD_ACTIVE } else { HUD_DIM };
+        let approx_name_w = cdef.name.len() as f32 * 6.5;
+        let name_x = bx + (bw - approx_name_w) / 2.0;
+        let name_y = by + bh / 2.0 + 5.0;
+        draw_text(cdef.name, name_x, name_y, 13.0, col);
+    }
+
+    // Separator between slider row and constellation row.
+    let sep_y = hud.row_constellation_y(screen_h) - HUD_PADDING;
+    draw_line(HUD_PADDING, sep_y, screen_w - HUD_PADDING, sep_y, 1.0, HUD_BORDER);
+}
+
 #[macroquad::main(window_conf)]
 async fn main() {
     // ── Ring buffer: main → audio (capacity 64 commands) ──────────────────
@@ -137,6 +273,16 @@ async fn main() {
     // Elapsed time for the shimmer animation uniform.
     let mut elapsed_time: f32 = 0.0;
 
+    // ── HUD bar ──────────────────────────────────────────────────────────────
+    let mut hud = HudState::new();
+
+    // Track whether a HUD slider drag is active (prevents canvas interaction).
+    let mut hud_drag_active = false;
+
+    // Track the last param values pushed to audio so we only push on change.
+    let mut last_depth_pct = hud.depth_pct;
+    let mut last_space_pct = hud.space_pct;
+
     loop {
         let dt = get_frame_time().min(0.05); // cap dt to avoid spiral-of-death
         elapsed_time += dt;
@@ -146,6 +292,11 @@ async fn main() {
         canvas.height = screen_height();
 
         // ── Input ──────────────────────────────────────────────────────────
+
+        // Tab: toggle HUD bar collapse.
+        if is_key_pressed(KeyCode::Tab) {
+            hud.toggle_collapse();
+        }
 
         // Key 1 / Key 2 / Key 3: change active node kind.
         if is_key_pressed(KeyCode::Key1) {
@@ -175,13 +326,6 @@ async fn main() {
         }
 
         // P: cycle to the next built-in Constellation (Pattern).
-        //
-        // Key chosen because:
-        //  - mnemonic: "P" for Pattern / Preset
-        //  - no collision with 1/2/3 (node kinds), S (scale), Space (pause),
-        //    C (clear), or Tab (HUD collapse, ticket #10)
-        //
-        // Cycling replaces the canvas contents immediately (clear + reload).
         if is_key_pressed(KeyCode::P) {
             constellation_idx = (constellation_idx + 1) % ALL_CONSTELLATIONS.len();
             load_constellation(&mut canvas, &ALL_CONSTELLATIONS[constellation_idx]);
@@ -189,33 +333,121 @@ async fn main() {
 
         let (mx, my) = mouse_position();
 
-        // Left-click / drag.
-        if is_mouse_button_pressed(MouseButton::Left) {
-            drag_active = canvas.begin_drag(mx, my);
-            if !drag_active {
-                canvas.spawn_node(mx, my);
+        // ── HUD mouse interaction ──────────────────────────────────────────
+        // Process HUD input first; if the click was inside the bar, suppress
+        // canvas interaction to avoid spawning nodes through the HUD.
+        let mouse_in_hud = hud.contains(mx, my, screen_height());
+
+        if is_mouse_button_pressed(MouseButton::Left) && mouse_in_hud {
+            {
+                // Node selector.
+                if let Some(kind) =
+                    hud.hit_node_selector(mx, my, screen_width(), screen_height())
+                {
+                    canvas.active_kind = kind;
+                }
+
+                // Scale selector.
+                if hud.expanded {
+                    if let Some(dir) =
+                        hud.hit_scale_selector(mx, my, screen_width(), screen_height())
+                    {
+                        if dir >= 0 {
+                            canvas.cycle_scale();
+                        } else {
+                            // Cycle backwards: advance n-1 times forward.
+                            let n = crate::physics::scale::ALL_SCALES.len();
+                            for _ in 0..(n - 1) {
+                                canvas.cycle_scale();
+                            }
+                        }
+                    }
+
+                    // Constellation loader.
+                    if let Some(idx) = hud.hit_constellation(
+                        mx,
+                        my,
+                        ALL_CONSTELLATIONS.len(),
+                        screen_width(),
+                        screen_height(),
+                    ) {
+                        constellation_idx = idx;
+                        load_constellation(
+                            &mut canvas,
+                            &ALL_CONSTELLATIONS[constellation_idx],
+                        );
+                    }
+                }
+
+                // Slider drag start.
+                if hud.expanded {
+                    if let Some(_id) =
+                        hud.begin_slider_drag(mx, my, screen_width(), screen_height())
+                    {
+                        hud_drag_active = true;
+                    }
+                }
             }
         }
-        if is_mouse_button_down(MouseButton::Left) && drag_active {
-            canvas.update_drag(mx, my);
-        }
-        if is_mouse_button_released(MouseButton::Left) {
-            canvas.end_drag();
-            drag_active = false;
+
+        if is_mouse_button_down(MouseButton::Left) && hud_drag_active {
+            hud.update_drag(mx);
         }
 
-        // Right-click: remove node.
-        if is_mouse_button_pressed(MouseButton::Right) {
-            canvas.remove_node_at(mx, my);
+        if is_mouse_button_released(MouseButton::Left) && hud_drag_active {
+            hud.end_drag();
+            hud_drag_active = false;
         }
 
-        // Scroll wheel on a node: step pitch offset ±1 semitone per tick.
-        // macroquad mouse_wheel() returns (x_delta, y_delta); y is positive
-        // when scrolling up and negative when scrolling down.
-        let (_, scroll_y) = mouse_wheel();
-        if scroll_y != 0.0 {
-            let delta = if scroll_y > 0.0 { 1 } else { -1 };
-            canvas.step_pitch_offset_at(mx, my, delta);
+        // Push UpdateParams whenever depth or space slider changes.
+        if (hud.depth_pct - last_depth_pct).abs() > 1e-4
+            || (hud.space_pct - last_space_pct).abs() > 1e-4
+        {
+            let _ = producer.push(AudioCommand::UpdateParams {
+                filter_cutoff: depth_pct_to_hz(hud.depth_pct),
+                delay_feedback: hud.space_pct,
+                master_gain: 0.7,
+            });
+            last_depth_pct = hud.depth_pct;
+            last_space_pct = hud.space_pct;
+        }
+
+        // Apply Pulse Tempo multiplier to canvas.
+        canvas.pulse_tempo = hud.pulse_tempo_multiplier();
+
+        // ── Canvas mouse interaction (only when not in HUD) ────────────────
+        if !mouse_in_hud && !hud_drag_active {
+            if is_mouse_button_pressed(MouseButton::Left) {
+                drag_active = canvas.begin_drag(mx, my);
+                if !drag_active {
+                    canvas.spawn_node(mx, my);
+                }
+            }
+            if is_mouse_button_down(MouseButton::Left) && drag_active {
+                canvas.update_drag(mx, my);
+            }
+            if is_mouse_button_released(MouseButton::Left) {
+                canvas.end_drag();
+                drag_active = false;
+            }
+
+            // Right-click: remove node.
+            if is_mouse_button_pressed(MouseButton::Right) {
+                canvas.remove_node_at(mx, my);
+            }
+
+            // Scroll wheel on a node: step pitch offset ±1 semitone per tick.
+            let (_, scroll_y) = mouse_wheel();
+            if scroll_y != 0.0 {
+                let delta = if scroll_y > 0.0 { 1 } else { -1 };
+                canvas.step_pitch_offset_at(mx, my, delta);
+            }
+        } else if !hud_drag_active {
+            // Still handle drag release even if mouse moved into HUD mid-drag.
+            if is_mouse_button_released(MouseButton::Left) && drag_active {
+                canvas.end_drag();
+                drag_active = false;
+            }
         }
 
         // ── Physics update ─────────────────────────────────────────────────
@@ -312,66 +544,16 @@ async fn main() {
             draw_circle_lines(node.x, node.y, NODE_RADIUS, 1.5, outline);
         }
 
-        // ── Minimal HUD strip ──────────────────────────────────────────────
-        // Bottom row: node selector + constellation name + scale selector.
-        // Active items are drawn in WHITE over the DARKGRAY base label.
-        //
-        // Layout:
-        //   [1] Emitter  [2] Resonator  [3] Sub    [P] Orbital Sonar    [S] < D Min Pent >
-        //   ← node selector →                      ← constellation →    ← scale selector →
-        //
-        //   PAUSED (shown in yellow at centre when paused)
-        //
-        // Full HUD widget (ticket #10) will replace this strip.
-        {
-            // Node selector.
-            let node_label = "[1] Emitter  [2] Resonator  [3] Sub";
-            let active_node_label = match canvas.active_kind {
-                NodeKind::PulseEmitter => "[1]",
-                NodeKind::Resonator => "[2]",
-                NodeKind::SubAnchor => "[3]",
-            };
-            draw_text(node_label, 16.0, screen_height() - 20.0, 18.0, DARKGRAY);
-            draw_text(active_node_label, 16.0, screen_height() - 20.0, 18.0, WHITE);
-
-            // Constellation name — centred; [P] cycles.
-            let const_name = ALL_CONSTELLATIONS[constellation_idx].name;
-            let const_label = format!("[P] {const_name}");
-            let const_x = screen_width() * 0.5 - const_label.len() as f32 * 4.5;
-            draw_text(
-                &const_label,
-                const_x,
-                screen_height() - 20.0,
-                18.0,
-                WHITE,
-            );
-
-            // Scale selector — shows current scale name; [S] cycles forward.
-            let scale_name = canvas.active_scale().name;
-            let scale_label = format!("[S] < {scale_name} >");
-            // Right-align: measure approximately (macroquad has no text-width API).
-            let scale_x = screen_width() - (scale_label.len() as f32 * 8.0 + 16.0);
-            draw_text(
-                &scale_label,
-                scale_x,
-                screen_height() - 20.0,
-                18.0,
-                WHITE,
-            );
-
-            // PAUSED indicator (GLOSSARY: Pause — "a PAUSED tag shows in the HUD bar").
-            if canvas.paused {
-                let paused_label = "PAUSED";
-                let paused_x = screen_width() * 0.5 - paused_label.len() as f32 * 5.0;
-                draw_text(
-                    paused_label,
-                    paused_x,
-                    screen_height() - 40.0,
-                    18.0,
-                    YELLOW,
-                );
-            }
-        }
+        // ── HUD bar ────────────────────────────────────────────────────────
+        draw_hud(
+            &hud,
+            canvas.active_kind,
+            canvas.active_scale().name,
+            canvas.paused,
+            constellation_idx,
+            screen_width(),
+            screen_height(),
+        );
 
         next_frame().await;
     }
