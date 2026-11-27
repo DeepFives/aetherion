@@ -1,11 +1,13 @@
 use macroquad::prelude::*;
 
 mod audio;
+mod constellation;
 mod physics;
 mod state;
 mod ui;
 
 use audio::dsp::depth_pct_to_hz;
+use constellation::{load_constellation, ALL_CONSTELLATIONS};
 use physics::wave_grid::{WaveGrid, COLS, ROWS};
 use physics::{
     Canvas, NodeKind, CLEAR_FADE_SECS, EMITTER_HUE, NODE_RADIUS, RESONATOR_HUE, RIPPLE_SPEED,
@@ -54,32 +56,7 @@ fn hsv_to_color(h: f32, s: f32, v: f32, a: f32) -> Color {
     Color::new(r, g, b, a)
 }
 
-/// Seed the canvas with the "Orbital Sonar" starter pattern:
-/// one slow Pulse Emitter at the centre, surrounded by a ring of 6 Resonators.
-///
-/// Per the ticket: "one slow emitter in a ring of resonators plays itself".
-fn seed_orbital_sonar(canvas: &mut Canvas) {
-    let cx = canvas.width * 0.5;
-    let cy = canvas.height * 0.5;
-    let h = canvas.height;
 
-    // Central emitter — 2.5 s beat interval (within spec's 1.5–4.0 s range).
-    canvas
-        .nodes
-        .push(physics::Node::new_emitter(cx, cy, 2.5, h));
-
-    // Six resonators arranged in a circle of radius 160 px around the emitter.
-    // The radius is chosen so the emitter's first ripple reaches them at
-    // ~160/480 ≈ 0.33 s, well before the next beat.
-    let ring_radius = 160.0_f32;
-    let n_resonators = 6usize;
-    for i in 0..n_resonators {
-        let angle = i as f32 * std::f32::consts::TAU / n_resonators as f32;
-        let x = cx + ring_radius * angle.cos();
-        let y = cy + ring_radius * angle.sin();
-        canvas.nodes.push(physics::Node::new_resonator(x, y, h));
-    }
-}
 
 /// Pack a wave grid into an RGBA8 byte buffer for GPU upload.
 ///
@@ -127,8 +104,11 @@ async fn main() {
     // ── Canvas ───────────────────────────────────────────────────────────────
     let mut canvas = Canvas::new(screen_width(), screen_height());
 
-    // Seed the demo arrangement.
-    seed_orbital_sonar(&mut canvas);
+    // Active constellation index (cycles with P key; 0 = Orbital Sonar default).
+    let mut constellation_idx: usize = 0;
+
+    // Load the default constellation (Orbital Sonar) so sound starts immediately.
+    load_constellation(&mut canvas, &ALL_CONSTELLATIONS[constellation_idx]);
 
     // ── Wave Grid ────────────────────────────────────────────────────────────
     let mut wave_grid = WaveGrid::new();
@@ -192,6 +172,19 @@ async fn main() {
         // C: begin soft canvas fade-out (clears nodes + ripples after ~0.5 s).
         if is_key_pressed(KeyCode::C) {
             canvas.begin_clear_fade();
+        }
+
+        // P: cycle to the next built-in Constellation (Pattern).
+        //
+        // Key chosen because:
+        //  - mnemonic: "P" for Pattern / Preset
+        //  - no collision with 1/2/3 (node kinds), S (scale), Space (pause),
+        //    C (clear), or Tab (HUD collapse, ticket #10)
+        //
+        // Cycling replaces the canvas contents immediately (clear + reload).
+        if is_key_pressed(KeyCode::P) {
+            constellation_idx = (constellation_idx + 1) % ALL_CONSTELLATIONS.len();
+            load_constellation(&mut canvas, &ALL_CONSTELLATIONS[constellation_idx]);
         }
 
         let (mx, my) = mouse_position();
@@ -320,12 +313,12 @@ async fn main() {
         }
 
         // ── Minimal HUD strip ──────────────────────────────────────────────
-        // Bottom row: node selector + scale selector + PAUSED indicator.
+        // Bottom row: node selector + constellation name + scale selector.
         // Active items are drawn in WHITE over the DARKGRAY base label.
         //
         // Layout:
-        //   [1] Emitter  [2] Resonator  [3] Sub      [S] < D Min Pent >
-        //   ← node selector →                        ← scale selector →
+        //   [1] Emitter  [2] Resonator  [3] Sub    [P] Orbital Sonar    [S] < D Min Pent >
+        //   ← node selector →                      ← constellation →    ← scale selector →
         //
         //   PAUSED (shown in yellow at centre when paused)
         //
@@ -340,6 +333,18 @@ async fn main() {
             };
             draw_text(node_label, 16.0, screen_height() - 20.0, 18.0, DARKGRAY);
             draw_text(active_node_label, 16.0, screen_height() - 20.0, 18.0, WHITE);
+
+            // Constellation name — centred; [P] cycles.
+            let const_name = ALL_CONSTELLATIONS[constellation_idx].name;
+            let const_label = format!("[P] {const_name}");
+            let const_x = screen_width() * 0.5 - const_label.len() as f32 * 4.5;
+            draw_text(
+                &const_label,
+                const_x,
+                screen_height() - 20.0,
+                18.0,
+                WHITE,
+            );
 
             // Scale selector — shows current scale name; [S] cycles forward.
             let scale_name = canvas.active_scale().name;
@@ -361,7 +366,7 @@ async fn main() {
                 draw_text(
                     paused_label,
                     paused_x,
-                    screen_height() - 20.0,
+                    screen_height() - 40.0,
                     18.0,
                     YELLOW,
                 );
@@ -425,11 +430,11 @@ mod tests {
         assert!((c.r - 1.0).abs() < 0.001 && (c.g - 1.0).abs() < 0.001 && (c.b - 1.0).abs() < 0.001);
     }
 
-    /// The orbital sonar seed places 7 nodes (1 emitter + 6 resonators).
+    /// The Orbital Sonar constellation places 7 nodes (1 emitter + 6 resonators).
     #[test]
-    fn seed_orbital_sonar_places_seven_nodes() {
+    fn orbital_sonar_places_seven_nodes() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        seed_orbital_sonar(&mut canvas);
+        load_constellation(&mut canvas, &ALL_CONSTELLATIONS[0]);
         assert_eq!(canvas.nodes.len(), 7, "1 emitter + 6 resonators");
         let emitter_count = canvas
             .nodes
@@ -479,11 +484,11 @@ mod tests {
         );
     }
 
-    /// After seeding, the emitter is near the canvas centre.
+    /// After loading Orbital Sonar, the emitter is near the canvas centre.
     #[test]
-    fn seed_emitter_is_at_centre() {
+    fn orbital_sonar_emitter_is_at_centre() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        seed_orbital_sonar(&mut canvas);
+        load_constellation(&mut canvas, &ALL_CONSTELLATIONS[0]);
         let emitter = canvas
             .nodes
             .iter()
@@ -493,13 +498,13 @@ mod tests {
         assert!((emitter.y - 360.0).abs() < 1.0, "emitter y should be 360");
     }
 
-    /// After seeding, the emitter starts playing within its beat interval.
+    /// After loading, the emitter starts playing within its beat interval.
     ///
     /// We advance slightly more than 2.5 s and expect at least one ripple.
     #[test]
-    fn seed_emitter_emits_within_beat_interval() {
+    fn orbital_sonar_emitter_emits_within_beat_interval() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        seed_orbital_sonar(&mut canvas);
+        load_constellation(&mut canvas, &ALL_CONSTELLATIONS[0]);
         let dt = 0.016_f32;
         let steps = (3.0_f32 / dt) as usize; // 3 seconds
         for _ in 0..steps {
@@ -509,6 +514,27 @@ mod tests {
             !canvas.ripples.is_empty(),
             "emitter should have produced ripples within 3 seconds"
         );
+    }
+
+    /// Launch loads Orbital Sonar as the default (index 0).
+    #[test]
+    fn default_constellation_is_orbital_sonar() {
+        assert_eq!(
+            ALL_CONSTELLATIONS[0].name,
+            "Orbital Sonar",
+            "default constellation (index 0) must be Orbital Sonar"
+        );
+    }
+
+    /// Cycling constellations wraps from last back to first.
+    #[test]
+    fn constellation_p_key_wraps_around() {
+        let mut idx = 0usize;
+        // Advance through all constellations.
+        for _ in 0..ALL_CONSTELLATIONS.len() {
+            idx = (idx + 1) % ALL_CONSTELLATIONS.len();
+        }
+        assert_eq!(idx, 0, "cycling wraps back to 0 after all constellations");
     }
 
     // ── pack_grid_to_rgba8 round-trip ────────────────────────────────────────
