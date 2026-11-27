@@ -8,7 +8,7 @@
 
 pub mod scale;
 
-use scale::y_to_freq;
+use scale::{degree_to_freq, y_to_degree, Scale, ALL_SCALES};
 use std::collections::HashMap;
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -92,6 +92,21 @@ pub struct Node {
     /// Position in canvas pixels (origin = top-left).
     pub x: f32,
     pub y: f32,
+    /// Scale-independent pitch bucket: 0 = highest pitch (top of canvas),
+    /// `SCALE_DEGREES − 1` = lowest pitch (bottom of canvas).
+    ///
+    /// Stored at spawn time from vertical position.  Frequency is derived
+    /// from (degree, active_scale) at trigger time, so changing the active
+    /// scale requantizes every existing node.
+    ///
+    /// ### Seam with ticket #6 (per-node pitch offset)
+    /// Ticket #6 adds a `pitch_offset_semitones: i32` field alongside this.
+    /// At trigger time the caller computes:
+    /// ```ignore
+    /// let base = degree_to_freq(node.degree, active_scale);
+    /// let freq = semitone_to_freq(base, node.pitch_offset_semitones);
+    /// ```
+    pub degree: usize,
     /// Kind-specific state.
     pub state: NodeState,
 }
@@ -120,12 +135,15 @@ impl Node {
     ///
     /// `time_until_emit` starts at 0 so the emitter fires on the very first
     /// update — avoids a silent pause before the first ripple after placement.
-    pub fn new_emitter(x: f32, y: f32, beat_interval: f32) -> Self {
+    ///
+    /// `canvas_height` is used to compute the degree at spawn time.
+    pub fn new_emitter(x: f32, y: f32, beat_interval: f32, canvas_height: f32) -> Self {
         Self {
             id: next_node_id(),
             kind: NodeKind::PulseEmitter,
             x,
             y,
+            degree: y_to_degree(y / canvas_height.max(1.0)),
             state: NodeState::Emitter {
                 beat_interval,
                 time_until_emit: 0.0, // fire on first update
@@ -134,12 +152,15 @@ impl Node {
     }
 
     /// Create a new Resonator at `(x, y)`.
-    pub fn new_resonator(x: f32, y: f32) -> Self {
+    ///
+    /// `canvas_height` is used to compute the degree at spawn time.
+    pub fn new_resonator(x: f32, y: f32, canvas_height: f32) -> Self {
         Self {
             id: next_node_id(),
             kind: NodeKind::Resonator,
             x,
             y,
+            degree: y_to_degree(y / canvas_height.max(1.0)),
             state: NodeState::Resonator {
                 cooldown_remaining: 0.0,
                 struck_passes: HashMap::new(),
@@ -147,12 +168,13 @@ impl Node {
         }
     }
 
-    /// The assigned note frequency for this node, derived from vertical position.
+    /// The assigned note frequency for this node, derived from the stored degree
+    /// and the currently active scale.
     ///
     /// Only meaningful for Resonators; Emitters are pitchless (spec §4A).
-    /// Canvas height is passed so we can normalise y.
-    pub fn assigned_freq(&self, canvas_height: f32) -> f32 {
-        y_to_freq(self.y / canvas_height.max(1.0))
+    /// Changing the active scale requantizes all existing nodes at trigger time.
+    pub fn assigned_freq(&self, active_scale: &Scale) -> f32 {
+        degree_to_freq(self.degree, active_scale)
     }
 
     /// Pan position derived from horizontal position: left edge = -1.0, right = +1.0.
@@ -292,6 +314,11 @@ pub struct Canvas {
     pub ripples: Vec<Ripple>,
     /// Next node kind to spawn on left-click (1 or 2).
     pub active_kind: NodeKind,
+    /// Index into `ALL_SCALES` for the currently active scale.
+    ///
+    /// Default: 0 (D Minor Pentatonic).  Advance with `cycle_scale()`.
+    /// HUD display: `active_scale().name`.
+    active_scale_idx: usize,
     /// Node being dragged, if any.
     pub dragging: Option<NodeId>,
     /// Offset from node centre to mouse at drag start (for smooth dragging).
@@ -307,10 +334,31 @@ impl Canvas {
             nodes: Vec::new(),
             ripples: Vec::new(),
             active_kind: NodeKind::PulseEmitter,
+            active_scale_idx: 0, // D Minor Pentatonic (default)
             dragging: None,
             drag_offset_x: 0.0,
             drag_offset_y: 0.0,
         }
+    }
+
+    /// Return a reference to the currently active scale.
+    ///
+    /// Defaults to D Minor Pentatonic (index 0) at startup.
+    pub fn active_scale(&self) -> &Scale {
+        &ALL_SCALES[self.active_scale_idx]
+    }
+
+    /// Advance to the next scale in `ALL_SCALES`, wrapping around.
+    ///
+    /// Order: D Min Pent → C Lydian → F# Hirajoshi → A Dorian → D Min Pent …
+    ///
+    /// Because frequencies are computed from (degree, active_scale) at trigger
+    /// time, all existing nodes automatically play the new scale on their next
+    /// strike — no stored state needs updating.
+    ///
+    /// Key binding: `S` (see `main.rs`).
+    pub fn cycle_scale(&mut self) {
+        self.active_scale_idx = (self.active_scale_idx + 1) % ALL_SCALES.len();
     }
 
     // ── Interaction ──────────────────────────────────────────────────────────
@@ -358,9 +406,9 @@ impl Canvas {
         let node = match self.active_kind {
             NodeKind::PulseEmitter => {
                 // Default beat interval: 2.0 s.
-                Node::new_emitter(mx, my, 2.0)
+                Node::new_emitter(mx, my, 2.0, self.height)
             }
-            NodeKind::Resonator => Node::new_resonator(mx, my),
+            NodeKind::Resonator => Node::new_resonator(mx, my, self.height),
         };
         self.nodes.push(node);
     }
@@ -488,7 +536,7 @@ impl Canvas {
                             node_id,
                             node_x: nx,
                             node_y: ny,
-                            freq_hz: self.nodes[ni].assigned_freq(self.height),
+                            freq_hz: self.nodes[ni].assigned_freq(self.active_scale()),
                             pan: self.nodes[ni].pan(self.width),
                             amplitude: ripple.amplitude,
                         },
@@ -655,7 +703,7 @@ mod tests {
         let mut canvas = Canvas::new(1280.0, 720.0);
 
         // Place one resonator at the centre.
-        canvas.nodes.push(Node::new_resonator(640.0, 360.0));
+        canvas.nodes.push(Node::new_resonator(640.0, 360.0, 720.0));
 
         // Manually inject a ripple that is *just* about to cross the resonator.
         // The resonator is at distance 100 from (540, 360).
@@ -692,7 +740,7 @@ mod tests {
     #[test]
     fn resonator_can_be_struck_after_cooldown() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        canvas.nodes.push(Node::new_resonator(640.0, 360.0));
+        canvas.nodes.push(Node::new_resonator(640.0, 360.0, 720.0));
 
         // First strike.
         let mut ripple = Ripple::new_primary(540.0, 360.0, 0.5);
@@ -719,7 +767,7 @@ mod tests {
     #[test]
     fn reflected_ripple_strikes_again() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        canvas.nodes.push(Node::new_resonator(640.0, 360.0));
+        canvas.nodes.push(Node::new_resonator(640.0, 360.0, 720.0));
 
         // First pass strikes the node.
         let mut ripple_pass0 = Ripple::new_primary(540.0, 360.0, 0.5);
@@ -767,7 +815,7 @@ mod tests {
     fn cooldown_prevents_immediate_feedback() {
         let mut canvas = Canvas::new(1280.0, 720.0);
         // Resonator at the centre.
-        canvas.nodes.push(Node::new_resonator(640.0, 360.0));
+        canvas.nodes.push(Node::new_resonator(640.0, 360.0, 720.0));
 
         // Strike the resonator.
         let mut r = Ripple::new_primary(540.0, 360.0, 0.5);
@@ -797,7 +845,7 @@ mod tests {
     #[test]
     fn emitter_fires_immediately_on_first_update() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 1.0));
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 1.0, 720.0));
         // First update should emit because time_until_emit starts at 0.
         canvas.update(0.016);
         assert!(
@@ -813,7 +861,7 @@ mod tests {
     #[test]
     fn emitter_emits_after_beat_interval() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 1.0));
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 1.0, 720.0));
 
         let dt = 0.001_f32; // 1 ms frames for high timing precision
         let mut emit_times: Vec<f32> = Vec::new();
@@ -858,7 +906,7 @@ mod tests {
     #[test]
     fn emitter_emits_periodically() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 0.5));
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 0.5, 720.0));
 
         let total_secs = 2.0_f32;
         let dt = 0.01_f32;
@@ -919,25 +967,29 @@ mod tests {
     /// Pan is -1 at left edge, +1 at right edge.
     #[test]
     fn node_pan_at_left_edge_is_minus_one() {
-        let n = Node::new_resonator(0.0, 360.0);
+        let n = Node::new_resonator(0.0, 360.0, 720.0);
         let pan = n.pan(1280.0);
         assert!((pan - (-1.0)).abs() < 0.01, "left edge pan should be -1");
     }
 
     #[test]
     fn node_pan_at_right_edge_is_plus_one() {
-        let n = Node::new_resonator(1280.0, 360.0);
+        let n = Node::new_resonator(1280.0, 360.0, 720.0);
         let pan = n.pan(1280.0);
         assert!((pan - 1.0).abs() < 0.01, "right edge pan should be +1");
     }
 
     /// Assigned freq for a node at the top of the canvas is higher than at bottom.
+    ///
+    /// Uses D Minor Pentatonic (the default scale) for the frequency check.
     #[test]
     fn resonator_top_has_higher_freq_than_bottom() {
-        let top = Node::new_resonator(640.0, 0.0);
-        let bottom = Node::new_resonator(640.0, 720.0);
+        use crate::physics::scale::SCALE_D_MINOR_PENTATONIC;
+        let top = Node::new_resonator(640.0, 0.0, 720.0);
+        let bottom = Node::new_resonator(640.0, 720.0, 720.0);
         assert!(
-            top.assigned_freq(720.0) > bottom.assigned_freq(720.0),
+            top.assigned_freq(&SCALE_D_MINOR_PENTATONIC)
+                > bottom.assigned_freq(&SCALE_D_MINOR_PENTATONIC),
             "higher canvas position → higher pitch"
         );
     }
@@ -948,7 +1000,7 @@ mod tests {
     #[test]
     fn drag_moves_node() {
         let mut canvas = Canvas::new(1280.0, 720.0);
-        canvas.nodes.push(Node::new_resonator(100.0, 100.0));
+        canvas.nodes.push(Node::new_resonator(100.0, 100.0, 720.0));
         let hit = canvas.begin_drag(100.0, 100.0);
         assert!(hit, "should have hit the node");
         canvas.update_drag(200.0, 150.0);
@@ -956,5 +1008,76 @@ mod tests {
         let n = &canvas.nodes[0];
         assert!((n.x - 200.0).abs() < 1.0, "node x should follow drag");
         assert!((n.y - 150.0).abs() < 1.0, "node y should follow drag");
+    }
+
+    // ── Scale integration (cycle_scale / active_scale) ───────────────────────
+
+    /// Default scale on startup is D Minor Pentatonic (index 0).
+    #[test]
+    fn canvas_default_scale_is_d_minor_pentatonic() {
+        use crate::physics::scale::SCALE_D_MINOR_PENTATONIC;
+        let canvas = Canvas::new(1280.0, 720.0);
+        assert_eq!(
+            *canvas.active_scale(),
+            SCALE_D_MINOR_PENTATONIC,
+            "default scale must be D Minor Pentatonic"
+        );
+    }
+
+    /// cycle_scale advances through all four scales and wraps around.
+    #[test]
+    fn canvas_cycle_scale_wraps_around() {
+        use crate::physics::scale::{
+            ALL_SCALES, SCALE_A_DORIAN, SCALE_C_LYDIAN, SCALE_D_MINOR_PENTATONIC,
+            SCALE_F_SHARP_HIRAJOSHI,
+        };
+        let mut canvas = Canvas::new(1280.0, 720.0);
+
+        assert_eq!(*canvas.active_scale(), SCALE_D_MINOR_PENTATONIC);
+        canvas.cycle_scale();
+        assert_eq!(*canvas.active_scale(), SCALE_C_LYDIAN);
+        canvas.cycle_scale();
+        assert_eq!(*canvas.active_scale(), SCALE_F_SHARP_HIRAJOSHI);
+        canvas.cycle_scale();
+        assert_eq!(*canvas.active_scale(), SCALE_A_DORIAN);
+        // Wraps back to D Minor Pentatonic.
+        canvas.cycle_scale();
+        assert_eq!(
+            *canvas.active_scale(),
+            SCALE_D_MINOR_PENTATONIC,
+            "after {n} cycles should wrap back to default",
+            n = ALL_SCALES.len()
+        );
+    }
+
+    /// Cycling the scale requantizes existing nodes: same degree, different freq.
+    ///
+    /// Spawn a resonator at the mid-canvas.  Record its frequency on D Min Pent,
+    /// cycle to C Lydian, assert the frequency changes (requantization happened).
+    #[test]
+    fn canvas_cycle_scale_requantizes_existing_nodes() {
+        use crate::physics::scale::SCALE_C_LYDIAN;
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        // Spawn a resonator at mid-canvas (degree ~4-5).
+        canvas.nodes.push(Node::new_resonator(640.0, 360.0, 720.0));
+        let degree = canvas.nodes[0].degree;
+
+        let freq_before = canvas.nodes[0].assigned_freq(canvas.active_scale());
+        canvas.cycle_scale(); // → C Lydian
+        let freq_after = canvas.nodes[0].assigned_freq(canvas.active_scale());
+
+        // The degree is unchanged; the frequency must differ (different scale).
+        assert_eq!(
+            canvas.nodes[0].degree,
+            degree,
+            "degree must not change on scale switch"
+        );
+        assert!(
+            (freq_before - freq_after).abs() > 1.0,
+            "degree {degree}: freq before ({freq_before:.1} Hz) should differ \
+             after cycling to C Lydian ({freq_after:.1} Hz)"
+        );
+        // Confirm active scale is now C Lydian.
+        assert_eq!(*canvas.active_scale(), SCALE_C_LYDIAN);
     }
 }
