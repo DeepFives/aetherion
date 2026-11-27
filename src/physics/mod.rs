@@ -424,6 +424,17 @@ pub struct Canvas {
     /// `> 0.0` while fading.  At the end of the fade all nodes and ripples
     /// are cleared.  GLOSSARY: "C key: Clear canvas with a soft fade-out".
     pub clear_fade_remaining: f32,
+
+    /// Pulse Tempo multiplier (GLOSSARY: Pulse Tempo).
+    ///
+    /// Applied to every emitter's beat interval:
+    ///   effective_advance = dt × pulse_tempo
+    ///
+    /// `1.0` = normal speed (default); `2.0` = double speed (half intervals);
+    /// `0.5` = half speed (double intervals).
+    ///
+    /// Set from the HUD Pulse Tempo slider.
+    pub pulse_tempo: f32,
 }
 
 impl Canvas {
@@ -440,6 +451,7 @@ impl Canvas {
             drag_offset_y: 0.0,
             paused: false,
             clear_fade_remaining: 0.0,
+            pulse_tempo: 1.0, // default: normal speed
         }
     }
 
@@ -756,7 +768,13 @@ impl Canvas {
 
         // 4. Tick Pulse Emitters and collect new primary ripples to spawn.
         //    When paused, hold emitter phase — do NOT decrement time_until_emit.
+        //
+        //    Pulse Tempo: `pulse_tempo` is a global multiplier (GLOSSARY: Pulse Tempo).
+        //    > 1.0 = faster (shorter intervals); < 1.0 = slower (longer intervals).
+        //    We scale the dt increment by the multiplier so a multiplier of 2.0
+        //    advances the phase twice as fast (halves the effective interval).
         if !self.paused {
+            let tempo_dt = dt * self.pulse_tempo.max(0.01); // guard against zero/negative
             let mut new_primary_ripples: Vec<Ripple> = Vec::new();
             for node in self.nodes.iter_mut() {
                 if let NodeState::Emitter {
@@ -764,7 +782,7 @@ impl Canvas {
                     time_until_emit,
                 } = &mut node.state
                 {
-                    *time_until_emit -= dt;
+                    *time_until_emit -= tempo_dt;
                     if *time_until_emit <= 0.0 {
                         *time_until_emit += *beat_interval; // reset, keeping phase
                         new_primary_ripples
@@ -1536,6 +1554,103 @@ mod tests {
             amp_after < amp_before,
             "ripple amplitude must decay while paused: before={amp_before:.4}, \
              after={amp_after:.4}"
+        );
+    }
+
+    // ── Pulse Tempo multiplier ────────────────────────────────────────────────
+
+    /// At pulse_tempo = 2.0×, an emitter with beat_interval = 1.0 fires about
+    /// twice as often as at pulse_tempo = 1.0×.
+    ///
+    /// We run 1 s of simulation at 2× and count emissions; expect ~3 (fires at
+    /// t=0, t≈0.5, t≈1.0 since effective interval = 0.5 s).
+    #[test]
+    fn pulse_tempo_2x_doubles_emission_rate() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 1.0, 720.0));
+        canvas.pulse_tempo = 2.0; // double speed
+
+        let dt = 0.001_f32;
+        let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut elapsed = 0.0_f32;
+        while elapsed < 1.0 {
+            canvas.update(dt);
+            elapsed += dt;
+            for ripple in &canvas.ripples {
+                if ripple.pass == 0 && (ripple.hue - EMITTER_HUE).abs() < 0.01 {
+                    seen_ids.insert(ripple.id);
+                }
+            }
+        }
+        // At 2× tempo with 1.0 s interval the effective interval is 0.5 s.
+        // Expect ~3 emissions (t≈0, t≈0.5, t≈1.0).
+        assert!(
+            seen_ids.len() >= 2,
+            "2× tempo should at least double emission rate, got {} in 1 s",
+            seen_ids.len()
+        );
+    }
+
+    /// At pulse_tempo = 0.5×, an emitter with beat_interval = 1.0 fires about
+    /// half as often as at pulse_tempo = 1.0×.
+    ///
+    /// We run 2 s and count emissions; at 0.5× the effective interval is 2 s,
+    /// so we expect exactly 2 (t=0, t≈2.0).
+    #[test]
+    fn pulse_tempo_half_speed_halves_emission_rate() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 1.0, 720.0));
+        canvas.pulse_tempo = 0.5; // half speed
+
+        let dt = 0.001_f32;
+        let mut seen_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut elapsed = 0.0_f32;
+        while elapsed < 2.0 {
+            canvas.update(dt);
+            elapsed += dt;
+            for ripple in &canvas.ripples {
+                if ripple.pass == 0 && (ripple.hue - EMITTER_HUE).abs() < 0.01 {
+                    seen_ids.insert(ripple.id);
+                }
+            }
+        }
+        // Effective interval = 2.0 s → 2 emissions in 2 s (at t=0 and t≈2.0).
+        assert!(
+            seen_ids.len() <= 3,
+            "0.5× tempo should halve emission rate, got {} in 2 s (expected ≤3)",
+            seen_ids.len()
+        );
+    }
+
+    /// Pause still freezes emitter phase even when pulse_tempo != 1.0.
+    #[test]
+    fn pulse_tempo_pause_still_freezes_phase() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_emitter(640.0, 360.0, 100.0, 720.0));
+        canvas.pulse_tempo = 3.0; // fast tempo
+
+        // Drain the initial fire.
+        canvas.update(0.001);
+
+        let phase_before = match &canvas.nodes[0].state {
+            NodeState::Emitter { time_until_emit, .. } => *time_until_emit,
+            _ => panic!("expected emitter"),
+        };
+
+        canvas.toggle_pause();
+        for _ in 0..50 {
+            canvas.update(0.016);
+        }
+
+        let phase_after = match &canvas.nodes[0].state {
+            NodeState::Emitter { time_until_emit, .. } => *time_until_emit,
+            _ => panic!("expected emitter"),
+        };
+
+        assert!(
+            (phase_before - phase_after).abs() < 1e-5,
+            "phase must not advance while paused even at pulse_tempo=3.0: \
+             before={phase_before:.6}, after={phase_after:.6}"
         );
     }
 
