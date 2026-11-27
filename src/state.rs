@@ -14,6 +14,11 @@ pub enum AudioCommand {
         pan: f32,
         /// Oscillator character 0.0 (pure sine) … 1.0 (pure triangle).
         timbre: f32,
+        /// ADSR release time in seconds.
+        ///
+        /// Use `RESONATOR_RELEASE_SECS` (2.0 s) for Resonators and
+        /// `SUB_ANCHOR_RELEASE_SECS` (3.0 s) for Sub-Anchors.
+        release_secs: f32,
     },
     /// Update global synthesis parameters.
     ///
@@ -34,7 +39,8 @@ pub enum AudioCommand {
 mod tests {
     use super::*;
 
-    /// AudioCommand::TriggerNote carries all four fields: freq_hz, velocity, pan, timbre.
+    /// AudioCommand::TriggerNote carries all five fields: freq_hz, velocity, pan, timbre,
+    /// release_secs.
     #[test]
     fn trigger_note_stores_fields() {
         let cmd = AudioCommand::TriggerNote {
@@ -42,6 +48,7 @@ mod tests {
             velocity: 0.8,
             pan: -0.5,
             timbre: 0.3,
+            release_secs: 2.0,
         };
         match cmd {
             AudioCommand::TriggerNote {
@@ -49,11 +56,13 @@ mod tests {
                 velocity,
                 pan,
                 timbre,
+                release_secs,
             } => {
                 assert_eq!(freq_hz, 440.0_f32);
                 assert_eq!(velocity, 0.8_f32);
                 assert_eq!(pan, -0.5_f32);
                 assert_eq!(timbre, 0.3_f32);
+                assert_eq!(release_secs, 2.0_f32);
             }
             _ => panic!("wrong variant"),
         }
@@ -90,6 +99,7 @@ mod tests {
             velocity: 0.5,
             pan: 0.0,
             timbre: 0.0,
+            release_secs: 2.0,
         };
         let _copy = cmd; // implicit copy
         let _ = cmd; // original still usable
@@ -118,18 +128,21 @@ mod tests {
             velocity: 1.0,
             pan: 0.0,
             timbre: 0.0,
+            release_secs: 2.0,
         };
         let second = AudioCommand::TriggerNote {
             freq_hz: 200.0,
             velocity: 1.0,
             pan: 0.0,
             timbre: 0.0,
+            release_secs: 2.0,
         };
         let dropped = AudioCommand::TriggerNote {
             freq_hz: 300.0,
             velocity: 1.0,
             pan: 0.0,
             timbre: 0.0,
+            release_secs: 2.0,
         };
 
         // Fill the ring.
