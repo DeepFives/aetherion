@@ -51,3 +51,11 @@ Canonical domain language. Terms here are binding for code, UI copy, and docs; w
 **Audio thread** — The cpal real-time callback: pops AudioCommands, drives voices. Must never allocate, lock, or print.
 
 **Ring buffer (rtrb)** — Lock-free SPSC channel between main and audio threads. One-way for commands; audio→main feedback goes via atomics.
+
+## Interface & system
+
+**HUD bar** — The minimal, square-cornered transport bar at the bottom edge of the window: node selector, scale selector, Depth / Space / Pulse Tempo sliders, and the constellation loader. Defaults: Depth 60%, Space 35%, Pulse Tempo 1.0×. Tab collapses it to a thin strip that keeps the active node kind visible (Round 3, Q1–Q3).
+
+**Pause** — The Spacebar state: existing ripples keep decaying while emitters hold their phase (not reset); unpausing resumes mid-beat. A `PAUSED` tag shows in the HUD bar (Round 3, Q4).
+
+**Window** — Opens at 1280×720, resizable, titled "Aetherion"; 16:9 maps cleanly onto the 200×112 wave grid (Round 3, Q6).
