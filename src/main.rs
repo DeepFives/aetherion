@@ -1,5 +1,10 @@
 use macroquad::prelude::*;
 
+mod audio;
+mod state;
+
+use state::AudioCommand;
+
 /// Background colour: deep-space pitch black (`#04070D`) from the visual spec.
 pub const BACKGROUND: Color = Color::from_hex(0x04070D);
 
@@ -19,7 +24,38 @@ pub fn window_conf() -> Conf {
 
 #[macroquad::main(window_conf)]
 async fn main() {
+    // ── Ring buffer: main → audio (capacity 64 commands) ──────────────────
+    // ADR-0001: single rtrb SPSC buffer; full ring drops newest (producer
+    // returns Err on push to a full buffer — we simply discard it).
+    let (producer, consumer) = rtrb::RingBuffer::<AudioCommand>::new(64);
+
+    // Wrap in a Cell so the closure below can mutate it without a Mutex.
+    // Producer is used only on the main thread; no cross-thread sharing.
+    let mut producer = producer;
+
+    // ── Audio stream ────────────────────────────────────────────────────────
+    // Keep the stream alive for the duration of the program.
+    // Returns None on headless systems; audio is then silently absent.
+    let _stream = audio::start_audio_stream(consumer);
+
+    // ── A major chord: A4, C#5, E5 ─────────────────────────────────────────
+    // These are the frequencies triggered when Space is pressed.
+    const CHORD: &[f32] = &[440.0, 554.37, 659.25];
+
     loop {
+        // ── Input ──────────────────────────────────────────────────────────
+        if is_key_pressed(KeyCode::Space) {
+            for &freq_hz in CHORD {
+                let cmd = AudioCommand::TriggerNote {
+                    freq_hz,
+                    velocity: 0.6,
+                };
+                // ADR-0001: drop newest on full ring (ignore Err).
+                let _ = producer.push(cmd);
+            }
+        }
+
+        // ── Render ─────────────────────────────────────────────────────────
         clear_background(BACKGROUND);
         next_frame().await;
     }

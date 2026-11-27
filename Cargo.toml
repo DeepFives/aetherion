@@ -11,3 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 macroquad = "0.4"
+cpal = "0.15"
+rtrb = "0.3"
