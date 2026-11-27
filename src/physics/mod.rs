@@ -7,6 +7,7 @@
 //! No allocation in the hot path once the Vecs are warmed up.
 
 pub mod scale;
+pub mod wave_grid;
 
 use scale::{degree_to_freq, semitone_to_freq, y_to_degree, Scale, ALL_SCALES, SCALE_DEGREES};
 use std::collections::HashMap;

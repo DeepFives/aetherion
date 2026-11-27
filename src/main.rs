@@ -3,14 +3,20 @@ use macroquad::prelude::*;
 mod audio;
 mod physics;
 mod state;
+mod ui;
 
+use physics::wave_grid::{WaveGrid, COLS, ROWS};
 use physics::{
-    Canvas, NodeKind, EMITTER_HUE, NODE_RADIUS, RESONATOR_HUE, SUB_ANCHOR_HUE,
+    Canvas, NodeKind, CLEAR_FADE_SECS, EMITTER_HUE, NODE_RADIUS, RESONATOR_HUE, RIPPLE_SPEED,
+    SUB_ANCHOR_HUE,
 };
 use state::AudioCommand;
 
 /// Background colour: deep-space pitch black (`#04070D`) from the visual spec.
 pub const BACKGROUND: Color = Color::from_hex(0x04070D);
+
+/// Normalisation ceiling for the wave grid height texture (matches `MAX_HEIGHT` in wave_grid).
+const GRID_MAX_HEIGHT: f32 = 2.0;
 
 /// Window configuration for the Aetherion canvas.
 ///
@@ -74,6 +80,29 @@ fn seed_orbital_sonar(canvas: &mut Canvas) {
     }
 }
 
+/// Pack a wave grid into an RGBA8 byte buffer for GPU upload.
+///
+/// Each cell's height is normalised from `[-max_h, max_h]` → `[0, 255]` and
+/// stored in the **red** channel.  G, B, A are unused (set to 0, 0, 255).
+///
+/// # Uniform contract
+/// The GLSL shader decodes as:  `h_norm = R/255.0 * 2.0 - 1.0`
+/// (see `water.glsl` `sampleH`).
+fn pack_grid_to_rgba8(grid: &WaveGrid, buf: &mut Vec<u8>, max_h: f32) {
+    buf.clear();
+    buf.reserve(COLS * ROWS * 4);
+    let inv = 1.0 / max_h;
+    for &h in grid.cur.iter() {
+        // Clamp, then map [-max_h, max_h] → [0, 1] → [0, 255].
+        let norm = ((h * inv).clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0;
+        let r = norm as u8;
+        buf.push(r); // R = height
+        buf.push(0); // G unused
+        buf.push(0); // B unused
+        buf.push(255); // A = 1 (opaque)
+    }
+}
+
 #[macroquad::main(window_conf)]
 async fn main() {
     // ── Ring buffer: main → audio (capacity 64 commands) ──────────────────
@@ -98,11 +127,36 @@ async fn main() {
     // Seed the demo arrangement.
     seed_orbital_sonar(&mut canvas);
 
+    // ── Wave Grid ────────────────────────────────────────────────────────────
+    let mut wave_grid = WaveGrid::new();
+
+    // ── Water shader material ────────────────────────────────────────────────
+    let water_material = ui::create_water_material()
+        .expect("water GLSL shader failed to compile — check src/ui/water.glsl");
+
+    // Height texture: 200×112 RGBA8, updated every frame.
+    // Initial content: all zeros (pitch black before any ripples).
+    let initial_pixels = vec![0u8; COLS * ROWS * 4];
+    // Fill alpha channel.
+    let mut initial_pixels_alpha = initial_pixels;
+    for i in 0..COLS * ROWS {
+        initial_pixels_alpha[i * 4 + 3] = 255;
+    }
+    let heights_texture = Texture2D::from_rgba8(COLS as u16, ROWS as u16, &initial_pixels_alpha);
+    heights_texture.set_filter(FilterMode::Linear);
+
+    // Reusable RGBA8 staging buffer (avoids per-frame heap allocations).
+    let mut rgba_buf: Vec<u8> = Vec::with_capacity(COLS * ROWS * 4);
+
     // Track whether a drag was initiated so we don't spawn on mouse release.
     let mut drag_active = false;
 
+    // Elapsed time for the shimmer animation uniform.
+    let mut elapsed_time: f32 = 0.0;
+
     loop {
         let dt = get_frame_time().min(0.05); // cap dt to avoid spiral-of-death
+        elapsed_time += dt;
 
         // Keep canvas dimensions in sync with window (supports resizing).
         canvas.width = screen_width();
@@ -197,27 +251,43 @@ async fn main() {
             }
         }
 
+        // ── Wave Grid update ────────────────────────────────────────────────
+        // Inject each live ripple's current wavefront into the grid, then step.
+        // ADR-0004: the grid is purely visual; strike detection stays in Canvas.
+        for ripple in &canvas.ripples {
+            let prev_r = (ripple.radius - RIPPLE_SPEED * dt).max(0.0);
+            wave_grid.inject_ring(
+                ripple.origin_x,
+                ripple.origin_y,
+                prev_r,
+                ripple.radius,
+                ripple.amplitude,
+                canvas.width,
+                canvas.height,
+            );
+        }
+        wave_grid.step();
+
+        // ── Upload grid to GPU texture ──────────────────────────────────────
+        pack_grid_to_rgba8(&wave_grid, &mut rgba_buf, GRID_MAX_HEIGHT);
+        heights_texture.update_from_bytes(COLS as u32, ROWS as u32, &rgba_buf);
+
         // ── Render ─────────────────────────────────────────────────────────
         clear_background(BACKGROUND);
 
-        // Draw ripples: expanding rings with hue-tinted, amplitude-modulated alpha.
-        for ripple in &canvas.ripples {
-            let alpha = (ripple.amplitude * 0.6).clamp(0.0, 0.6);
-            let hue = ripple.hue;
-            let col = hsv_to_color(hue, 0.7, 0.9, alpha);
-            draw_circle_lines(
-                ripple.origin_x,
-                ripple.origin_y,
-                ripple.radius,
-                1.5,
-                col,
-            );
-        }
+        // ── Draw water shader background ────────────────────────────────────
+        gl_use_material(&water_material);
+        water_material.set_texture("u_heights", heights_texture.clone());
+        water_material.set_uniform("u_time", elapsed_time);
+        water_material.set_uniform("u_resolution", (screen_width(), screen_height()));
+        water_material.set_uniform("u_max_height", GRID_MAX_HEIGHT);
+        draw_rectangle(0.0, 0.0, screen_width(), screen_height(), WHITE);
+        gl_use_default_material();
 
-        // Draw nodes on top of ripples.
+        // Draw nodes on top of the water shader.
         // During a fade-out, scale node alpha so they visually fade with the ripples.
         let node_alpha = if canvas.clear_fade_remaining > 0.0 {
-            (canvas.clear_fade_remaining / physics::CLEAR_FADE_SECS).clamp(0.0, 1.0)
+            (canvas.clear_fade_remaining / CLEAR_FADE_SECS).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -436,5 +506,54 @@ mod tests {
             !canvas.ripples.is_empty(),
             "emitter should have produced ripples within 3 seconds"
         );
+    }
+
+    // ── pack_grid_to_rgba8 round-trip ────────────────────────────────────────
+
+    /// A zero grid packs to R=127 (midpoint of [0,255]).
+    #[test]
+    fn pack_zero_height_gives_midpoint() {
+        let grid = WaveGrid::new();
+        let mut buf = Vec::new();
+        pack_grid_to_rgba8(&grid, &mut buf, GRID_MAX_HEIGHT);
+        // Every R byte should be 127 (0.5*255 ≈ 127).
+        assert_eq!(buf.len(), COLS * ROWS * 4);
+        for i in 0..COLS * ROWS {
+            assert_eq!(buf[i * 4], 127, "zero height should encode to R=127");
+        }
+    }
+
+    /// Maximum positive height packs to R=255.
+    #[test]
+    fn pack_max_height_gives_255() {
+        let mut grid = WaveGrid::new();
+        // Inject at centre at maximum amplitude directly.
+        let idx = 56 * COLS + 100;
+        grid.cur[idx] = GRID_MAX_HEIGHT;
+        let mut buf = Vec::new();
+        pack_grid_to_rgba8(&grid, &mut buf, GRID_MAX_HEIGHT);
+        assert_eq!(buf[idx * 4], 255, "max height should encode to R=255");
+    }
+
+    /// Minimum (most negative) height packs to R=0.
+    #[test]
+    fn pack_min_height_gives_0() {
+        let mut grid = WaveGrid::new();
+        let idx = 56 * COLS + 100;
+        grid.cur[idx] = -GRID_MAX_HEIGHT;
+        let mut buf = Vec::new();
+        pack_grid_to_rgba8(&grid, &mut buf, GRID_MAX_HEIGHT);
+        assert_eq!(buf[idx * 4], 0, "min height should encode to R=0");
+    }
+
+    /// Alpha channel is always 255.
+    #[test]
+    fn pack_alpha_is_always_opaque() {
+        let grid = WaveGrid::new();
+        let mut buf = Vec::new();
+        pack_grid_to_rgba8(&grid, &mut buf, GRID_MAX_HEIGHT);
+        for i in 0..COLS * ROWS {
+            assert_eq!(buf[i * 4 + 3], 255, "alpha must always be 255 (opaque)");
+        }
     }
 }
