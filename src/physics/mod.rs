@@ -8,7 +8,7 @@
 
 pub mod scale;
 
-use scale::{degree_to_freq, y_to_degree, Scale, ALL_SCALES};
+use scale::{degree_to_freq, semitone_to_freq, y_to_degree, Scale, ALL_SCALES, SCALE_DEGREES};
 use std::collections::HashMap;
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -54,6 +54,33 @@ pub const EMITTER_HUE: f32 = 0.514; // 185/360
 /// Hue of a Resonator (teal/violet family, HSV hue ~270°).
 pub const RESONATOR_HUE: f32 = 0.750; // 270/360
 
+/// Hue of a Sub-Anchor (deep indigo, HSV hue ~250°).
+pub const SUB_ANCHOR_HUE: f32 = 0.694; // 250/360
+
+/// Wave amplitude threshold above which a Sub-Anchor triggers its drone.
+///
+/// A ripple's amplitude starts at 1.0 (PRIMARY_AMPLITUDE) and decays by
+/// AMPLITUDE_DECAY per second.  Requiring ≥ 0.3 means only fresh,
+/// high-energy wavefronts activate a Sub-Anchor — distant or decayed ripples
+/// that arrive with amplitude < 0.3 are ignored.
+///
+/// GLOSSARY: "Sub-Anchor — triggered only by wave intersections whose
+/// amplitude at the node exceeds a fixed threshold constant".
+pub const SUB_ANCHOR_THRESHOLD: f32 = 0.3;
+
+/// Cooldown after a Sub-Anchor triggers: same as Resonator (ADR-0004 applies).
+/// Reserved for future calibration; the actual cooldown used is `RESONATOR_COOLDOWN_SECS`.
+#[allow(dead_code)]
+pub const SUB_ANCHOR_COOLDOWN_SECS: f32 = RESONATOR_COOLDOWN_SECS;
+
+/// Maximum scroll-wheel pitch offset in semitones, in either direction.
+///
+/// Two octaves = 24 semitones.  Clamped to [-24, +24].
+pub const PITCH_OFFSET_MAX_SEMITONES: i32 = 24;
+
+/// Duration of the soft canvas fade-out triggered by the C key (seconds).
+pub const CLEAR_FADE_SECS: f32 = 0.5;
+
 /// A monotonically increasing ripple ID counter.
 static RIPPLE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -63,13 +90,16 @@ fn next_ripple_id() -> u64 {
 
 // ── Node kinds ───────────────────────────────────────────────────────────────
 
-/// The kind of a canvas node (GLOSSARY: Node, Pulse Emitter, Resonator).
+/// The kind of a canvas node (GLOSSARY: Node, Pulse Emitter, Resonator, Sub-Anchor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     /// Kind 1 — cyan.  Emits a primary ripple at its beat interval.
     PulseEmitter,
     /// Kind 2 — teal/violet.  Silent until struck; plays note + secondary ripple.
     Resonator,
+    /// Kind 3 — deep indigo.  Low-octave drone/swell triggered only when wave
+    /// amplitude at the node exceeds `SUB_ANCHOR_THRESHOLD`.
+    SubAnchor,
 }
 
 // ── Node ─────────────────────────────────────────────────────────────────────
@@ -98,15 +128,17 @@ pub struct Node {
     /// Stored at spawn time from vertical position.  Frequency is derived
     /// from (degree, active_scale) at trigger time, so changing the active
     /// scale requantizes every existing node.
+    pub degree: usize,
+    /// Per-node scroll-wheel pitch offset in semitones.
     ///
-    /// ### Seam with ticket #6 (per-node pitch offset)
-    /// Ticket #6 adds a `pitch_offset_semitones: i32` field alongside this.
-    /// At trigger time the caller computes:
+    /// Clamped to `[-PITCH_OFFSET_MAX_SEMITONES, +PITCH_OFFSET_MAX_SEMITONES]`
+    /// (±24 semitones = ±2 octaves).  Applied after `degree_to_freq` at
+    /// trigger time:
     /// ```ignore
     /// let base = degree_to_freq(node.degree, active_scale);
     /// let freq = semitone_to_freq(base, node.pitch_offset_semitones);
     /// ```
-    pub degree: usize,
+    pub pitch_offset_semitones: i32,
     /// Kind-specific state.
     pub state: NodeState,
 }
@@ -128,6 +160,13 @@ pub enum NodeState {
         cooldown_remaining: f32,
         struck_passes: HashMap<(u64, u32), bool>,
     },
+    /// Sub-Anchor: same once-per-pass tracking as a Resonator, plus a
+    /// cooldown.  Triggers only when the striking ripple's amplitude exceeds
+    /// `SUB_ANCHOR_THRESHOLD`.
+    SubAnchor {
+        cooldown_remaining: f32,
+        struck_passes: HashMap<(u64, u32), bool>,
+    },
 }
 
 impl Node {
@@ -144,6 +183,7 @@ impl Node {
             x,
             y,
             degree: y_to_degree(y / canvas_height.max(1.0)),
+            pitch_offset_semitones: 0,
             state: NodeState::Emitter {
                 beat_interval,
                 time_until_emit: 0.0, // fire on first update
@@ -161,6 +201,7 @@ impl Node {
             x,
             y,
             degree: y_to_degree(y / canvas_height.max(1.0)),
+            pitch_offset_semitones: 0,
             state: NodeState::Resonator {
                 cooldown_remaining: 0.0,
                 struck_passes: HashMap::new(),
@@ -168,13 +209,56 @@ impl Node {
         }
     }
 
-    /// The assigned note frequency for this node, derived from the stored degree
-    /// and the currently active scale.
+    /// Create a new Sub-Anchor at `(x, y)`.
     ///
-    /// Only meaningful for Resonators; Emitters are pitchless (spec §4A).
+    /// A Sub-Anchor is pitched one to two octaves below the scale root.
+    /// We store it at the maximum degree (bottom = lowest pitch) so its base
+    /// frequency is the scale root, and add a fixed −12 semitone offset so
+    /// it always drones one octave below the root when spawned.
+    ///
+    /// `canvas_height` is used to compute the degree at spawn time.
+    pub fn new_sub_anchor(x: f32, y: f32, _canvas_height: f32) -> Self {
+        Self {
+            id: next_node_id(),
+            kind: NodeKind::SubAnchor,
+            x,
+            y,
+            // Spawn at degree SCALE_DEGREES-1 (lowest: scale root) and shift
+            // down one octave so the Sub-Anchor is below the active scale range.
+            degree: SCALE_DEGREES - 1,
+            pitch_offset_semitones: -12,
+            state: NodeState::SubAnchor {
+                cooldown_remaining: 0.0,
+                struck_passes: HashMap::new(),
+            },
+        }
+    }
+
+    /// The assigned note frequency for this node, derived from the stored degree,
+    /// the currently active scale, and the per-node `pitch_offset_semitones`.
+    ///
+    /// For Resonators and Sub-Anchors the pitch is:
+    ///   `base_freq * 2^(pitch_offset_semitones / 12)`
+    ///
+    /// Emitters are pitchless (spec §4A) but the formula is correct for all
+    /// kinds — callers decide whether to use it.
+    ///
     /// Changing the active scale requantizes all existing nodes at trigger time.
     pub fn assigned_freq(&self, active_scale: &Scale) -> f32 {
-        degree_to_freq(self.degree, active_scale)
+        let base = degree_to_freq(self.degree, active_scale);
+        semitone_to_freq(base, self.pitch_offset_semitones)
+    }
+
+    /// Step this node's pitch offset up (`delta > 0`) or down (`delta < 0`)
+    /// by `delta` semitones, clamped to ±`PITCH_OFFSET_MAX_SEMITONES`.
+    ///
+    /// Called from the scroll-wheel input handler.
+    pub fn step_pitch_offset(&mut self, delta: i32) {
+        self.pitch_offset_semitones =
+            (self.pitch_offset_semitones + delta).clamp(
+                -PITCH_OFFSET_MAX_SEMITONES,
+                PITCH_OFFSET_MAX_SEMITONES,
+            );
     }
 
     /// Pan position derived from horizontal position: left edge = -1.0, right = +1.0.
@@ -182,10 +266,13 @@ impl Node {
         (self.x / canvas_width.max(1.0)) * 2.0 - 1.0
     }
 
-    /// True if this Resonator is currently in its cooldown period.
+    /// True if this Resonator or Sub-Anchor is currently in its cooldown period.
     pub fn in_cooldown(&self) -> bool {
         match &self.state {
             NodeState::Resonator {
+                cooldown_remaining, ..
+            }
+            | NodeState::SubAnchor {
                 cooldown_remaining, ..
             } => *cooldown_remaining > 0.0,
             _ => false,
@@ -290,13 +377,15 @@ impl Ripple {
 /// The result of a strike detected during `Canvas::update`.
 #[derive(Debug, Clone)]
 pub struct StrikeEvent {
-    /// Identity of the struck node — not consumed by the ticket #5 main loop
-    /// but exposed for future callers (tickets #6, #7).
+    /// Identity of the struck node — used by tests and future callers.
     #[allow(dead_code)]
     pub node_id: NodeId,
+    /// Kind of the struck node — callers use this to distinguish Resonator
+    /// (spawn secondary ripple) from SubAnchor (drone, no secondary ripple).
+    pub node_kind: NodeKind,
     pub node_x: f32,
     pub node_y: f32,
-    /// Frequency the resonator should play.
+    /// Frequency the node should play.
     pub freq_hz: f32,
     /// Pan position derived from horizontal position.
     pub pan: f32,
@@ -312,7 +401,7 @@ pub struct Canvas {
     pub height: f32,
     pub nodes: Vec<Node>,
     pub ripples: Vec<Ripple>,
-    /// Next node kind to spawn on left-click (1 or 2).
+    /// Next node kind to spawn on left-click (keys 1–3).
     pub active_kind: NodeKind,
     /// Index into `ALL_SCALES` for the currently active scale.
     ///
@@ -324,6 +413,16 @@ pub struct Canvas {
     /// Offset from node centre to mouse at drag start (for smooth dragging).
     drag_offset_x: f32,
     drag_offset_y: f32,
+    /// Pause state (Spacebar toggle).
+    ///
+    /// When `true`: existing ripples keep decaying, but emitters hold their
+    /// phase (time_until_emit is NOT advanced).  GLOSSARY: "Pause".
+    pub paused: bool,
+    /// Remaining seconds in a soft fade-out triggered by the C key.
+    ///
+    /// `> 0.0` while fading.  At the end of the fade all nodes and ripples
+    /// are cleared.  GLOSSARY: "C key: Clear canvas with a soft fade-out".
+    pub clear_fade_remaining: f32,
 }
 
 impl Canvas {
@@ -338,6 +437,8 @@ impl Canvas {
             dragging: None,
             drag_offset_x: 0.0,
             drag_offset_y: 0.0,
+            paused: false,
+            clear_fade_remaining: 0.0,
         }
     }
 
@@ -359,6 +460,41 @@ impl Canvas {
     /// Key binding: `S` (see `main.rs`).
     pub fn cycle_scale(&mut self) {
         self.active_scale_idx = (self.active_scale_idx + 1) % ALL_SCALES.len();
+    }
+
+    // ── Canvas-level controls ────────────────────────────────────────────────
+
+    /// Toggle pause state (Spacebar).
+    ///
+    /// GLOSSARY "Pause": existing ripples keep decaying; emitters hold their
+    /// phase (time_until_emit is NOT advanced while paused).
+    pub fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+    }
+
+    /// Begin a soft fade-out of all nodes and ripples (C key).
+    ///
+    /// All ripple amplitudes will be scaled toward zero over `CLEAR_FADE_SECS`.
+    /// At the end of the fade, all nodes and ripples are removed.
+    ///
+    /// Calling this while a fade is already in progress resets the timer.
+    pub fn begin_clear_fade(&mut self) {
+        self.clear_fade_remaining = CLEAR_FADE_SECS;
+    }
+
+    /// Step the pitch offset of the topmost node under `(mx, my)` by `delta`
+    /// semitones (from scroll-wheel input).
+    ///
+    /// Does nothing if no node is under the cursor.  Returns `true` if a node
+    /// was found and adjusted.
+    pub fn step_pitch_offset_at(&mut self, mx: f32, my: f32, delta: i32) -> bool {
+        for node in self.nodes.iter_mut().rev() {
+            if dist2d(node.x, node.y, mx, my) <= NODE_RADIUS {
+                node.step_pitch_offset(delta);
+                return true;
+            }
+        }
+        false
     }
 
     // ── Interaction ──────────────────────────────────────────────────────────
@@ -409,6 +545,7 @@ impl Canvas {
                 Node::new_emitter(mx, my, 2.0, self.height)
             }
             NodeKind::Resonator => Node::new_resonator(mx, my, self.height),
+            NodeKind::SubAnchor => Node::new_sub_anchor(mx, my, self.height),
         };
         self.nodes.push(node);
     }
@@ -422,10 +559,40 @@ impl Canvas {
 
     /// Advance the canvas by `dt` seconds.
     ///
-    /// Returns a list of [`StrikeEvent`]s — one per Resonator struck this
-    /// frame.  The caller is responsible for pushing `TriggerNote` commands
-    /// through the rtrb ring and spawning secondary ripples.
+    /// Returns a list of [`StrikeEvent`]s — one per Resonator or Sub-Anchor
+    /// struck this frame.  The caller is responsible for pushing `TriggerNote`
+    /// commands through the rtrb ring and spawning secondary ripples
+    /// (Resonators only; Sub-Anchors do not emit secondary ripples).
+    ///
+    /// ## Pause behaviour (GLOSSARY: Pause)
+    /// When `self.paused` is `true`, emitters hold their phase: `time_until_emit`
+    /// is NOT decremented.  Existing ripples continue to decay and move normally.
+    /// No new primary ripples are emitted while paused.
+    ///
+    /// ## Fade-out behaviour (C key)
+    /// When `self.clear_fade_remaining > 0`, all ripple amplitudes are scaled by
+    /// `remaining / CLEAR_FADE_SECS` each frame so they fade to silence.  When
+    /// the timer reaches zero all nodes and ripples are cleared.
     pub fn update(&mut self, dt: f32) -> Vec<StrikeEvent> {
+        // 0. Soft fade-out: scale ripple amplitudes toward zero.
+        //    Nodes are cleared at the end of the fade.
+        if self.clear_fade_remaining > 0.0 {
+            let prev = self.clear_fade_remaining;
+            self.clear_fade_remaining = (prev - dt).max(0.0);
+            // Scale factor: starts at 1.0 at the beginning of the fade and
+            // reaches 0.0 when the timer expires.  We apply a per-frame
+            // multiplier so the amplitude decay is consistent regardless of dt.
+            let scale = self.clear_fade_remaining / CLEAR_FADE_SECS;
+            for ripple in self.ripples.iter_mut() {
+                ripple.amplitude *= scale;
+            }
+            if self.clear_fade_remaining == 0.0 {
+                self.nodes.clear();
+                self.ripples.clear();
+                return Vec::new();
+            }
+        }
+
         // 1. Advance ripples; collect per-ripple previous radii for crossing tests.
         let prev_radii: Vec<f32> = self.ripples.iter().map(|r| r.radius).collect();
 
@@ -446,7 +613,8 @@ impl Canvas {
                 self.width,
                 self.height,
             );
-            if prev_r < min_border_dist && ripple.radius >= min_border_dist
+            if prev_r < min_border_dist
+                && ripple.radius >= min_border_dist
                 && ripple.amplitude >= MIN_AMPLITUDE
             {
                 new_reflections.push(ripple.reflect());
@@ -457,35 +625,37 @@ impl Canvas {
         self.ripples.extend(new_reflections);
 
         // Remove dead ripples (amplitude too low or radius exceeded max).
-        // We need to also store post-tick state for strike detection.
-        // Build a map: ripple index → (id, pass, origin, new_radius, prev_radius).
-        // Then cull dead ripples (those where tick returned false).
-        // Note: we already ticked, so we just need to retain live ones.
         self.ripples
             .retain(|r| r.amplitude >= MIN_AMPLITUDE && r.radius <= r.max_radius);
 
-        // 2. Advance Resonator cooldowns.
+        // 2. Advance Resonator and Sub-Anchor cooldowns.
         for node in self.nodes.iter_mut() {
-            if let NodeState::Resonator {
-                cooldown_remaining, ..
-            } = &mut node.state
-            {
-                if *cooldown_remaining > 0.0 {
+            match &mut node.state {
+                NodeState::Resonator {
+                    cooldown_remaining, ..
+                }
+                | NodeState::SubAnchor {
+                    cooldown_remaining, ..
+                } => {
                     *cooldown_remaining = (*cooldown_remaining - dt).max(0.0);
                 }
+                _ => {}
             }
         }
 
         // 3. Strike detection (ADR-0004).
         //
-        // For each ripple × each eligible Resonator: test whether the wavefront
-        // swept across the node position this frame.  "Eligible" = not in
-        // cooldown AND the (ripple.id, ripple.pass) pair has not struck this
-        // node before.
+        // For each ripple × each eligible Resonator or Sub-Anchor: test whether
+        // the wavefront swept across the node position this frame.
+        //
+        // "Eligible" Resonator = not in cooldown AND (ripple.id, ripple.pass) not
+        // yet recorded as struck.
+        //
+        // "Eligible" Sub-Anchor = same guard, PLUS the ripple's amplitude must
+        // exceed SUB_ANCHOR_THRESHOLD at the moment of crossing.
         //
         // prev_r is reconstructed as `radius - RIPPLE_SPEED * dt` because
-        // `tick` adds exactly `RIPPLE_SPEED * dt` to radius — this avoids
-        // carrying a separate snapshot through the cull step.
+        // `tick` adds exactly `RIPPLE_SPEED * dt` to radius.
         //
         // Detection and mutation are split into two passes to satisfy the
         // borrow checker: the first pass collects `DetectedStrike` values
@@ -501,12 +671,15 @@ impl Canvas {
         }
 
         // Snapshot eligible nodes (read-only borrow of self.nodes).
-        let candidates: Vec<(usize, NodeId, f32, f32)> = self
+        let candidates: Vec<(usize, NodeId, NodeKind, f32, f32)> = self
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.kind == NodeKind::Resonator && !n.in_cooldown())
-            .map(|(i, n)| (i, n.id, n.x, n.y))
+            .filter(|(_, n)| {
+                matches!(n.kind, NodeKind::Resonator | NodeKind::SubAnchor)
+                    && !n.in_cooldown()
+            })
+            .map(|(i, n)| (i, n.id, n.kind, n.x, n.y))
             .collect();
 
         let mut detected: Vec<DetectedStrike> = Vec::new();
@@ -514,15 +687,23 @@ impl Canvas {
         for ripple in &self.ripples {
             let prev_r = (ripple.radius - RIPPLE_SPEED * dt).max(0.0);
 
-            for &(ni, node_id, nx, ny) in &candidates {
+            for &(ni, node_id, node_kind, nx, ny) in &candidates {
                 // Once-per-pass guard: skip if this (id, pass) already struck.
                 let already = match &self.nodes[ni].state {
-                    NodeState::Resonator { struck_passes, .. } => {
+                    NodeState::Resonator { struck_passes, .. }
+                    | NodeState::SubAnchor { struck_passes, .. } => {
                         struck_passes.contains_key(&(ripple.id, ripple.pass))
                     }
                     _ => true,
                 };
                 if already {
+                    continue;
+                }
+
+                // Sub-Anchor: skip if amplitude is below threshold.
+                if node_kind == NodeKind::SubAnchor
+                    && ripple.amplitude < SUB_ANCHOR_THRESHOLD
+                {
                     continue;
                 }
 
@@ -534,6 +715,7 @@ impl Canvas {
                         ripple_pass: ripple.pass,
                         event: StrikeEvent {
                             node_id,
+                            node_kind,
                             node_x: nx,
                             node_y: ny,
                             freq_hz: self.nodes[ni].assigned_freq(self.active_scale()),
@@ -551,38 +733,46 @@ impl Canvas {
         let mut strikes: Vec<StrikeEvent> = Vec::new();
 
         for d in detected {
-            if let NodeState::Resonator {
-                struck_passes,
-                cooldown_remaining,
-            } = &mut self.nodes[d.node_idx].state
-            {
-                struck_passes.insert((d.ripple_id, d.ripple_pass), true);
-                *cooldown_remaining = RESONATOR_COOLDOWN_SECS;
+            match &mut self.nodes[d.node_idx].state {
+                NodeState::Resonator {
+                    struck_passes,
+                    cooldown_remaining,
+                }
+                | NodeState::SubAnchor {
+                    struck_passes,
+                    cooldown_remaining,
+                } => {
+                    struck_passes.insert((d.ripple_id, d.ripple_pass), true);
+                    *cooldown_remaining = RESONATOR_COOLDOWN_SECS;
+                }
+                _ => {}
             }
-            // Only emit one StrikeEvent per node per frame (a node can only
-            // fire once per cooldown; multiple ripples crossing in the same
-            // frame only count as one hit).
+            // Only emit one StrikeEvent per node per frame.
             if seen_nodes.insert(d.node_id) {
                 strikes.push(d.event);
             }
         }
 
         // 4. Tick Pulse Emitters and collect new primary ripples to spawn.
-        let mut new_primary_ripples: Vec<Ripple> = Vec::new();
-        for node in self.nodes.iter_mut() {
-            if let NodeState::Emitter {
-                beat_interval,
-                time_until_emit,
-            } = &mut node.state
-            {
-                *time_until_emit -= dt;
-                if *time_until_emit <= 0.0 {
-                    *time_until_emit += *beat_interval; // reset, keeping phase
-                    new_primary_ripples.push(Ripple::new_primary(node.x, node.y, EMITTER_HUE));
+        //    When paused, hold emitter phase — do NOT decrement time_until_emit.
+        if !self.paused {
+            let mut new_primary_ripples: Vec<Ripple> = Vec::new();
+            for node in self.nodes.iter_mut() {
+                if let NodeState::Emitter {
+                    beat_interval,
+                    time_until_emit,
+                } = &mut node.state
+                {
+                    *time_until_emit -= dt;
+                    if *time_until_emit <= 0.0 {
+                        *time_until_emit += *beat_interval; // reset, keeping phase
+                        new_primary_ripples
+                            .push(Ripple::new_primary(node.x, node.y, EMITTER_HUE));
+                    }
                 }
             }
+            self.ripples.extend(new_primary_ripples);
         }
-        self.ripples.extend(new_primary_ripples);
 
         // Prune struck_passes maps to prevent unbounded growth.
         // Keep only entries whose ripple id is still live.
@@ -592,8 +782,12 @@ impl Canvas {
             .map(|r| (r.id, r.pass))
             .collect();
         for node in self.nodes.iter_mut() {
-            if let NodeState::Resonator { struck_passes, .. } = &mut node.state {
-                struck_passes.retain(|k, _| live_ids.contains(k));
+            match &mut node.state {
+                NodeState::Resonator { struck_passes, .. }
+                | NodeState::SubAnchor { struck_passes, .. } => {
+                    struck_passes.retain(|k, _| live_ids.contains(k));
+                }
+                _ => {}
             }
         }
 
@@ -1079,5 +1273,334 @@ mod tests {
         );
         // Confirm active scale is now C Lydian.
         assert_eq!(*canvas.active_scale(), SCALE_C_LYDIAN);
+    }
+
+    // ── Sub-Anchor: amplitude threshold ──────────────────────────────────────
+
+    /// A Sub-Anchor is NOT triggered when the ripple amplitude is below the
+    /// threshold.
+    #[test]
+    fn sub_anchor_silent_below_threshold() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_sub_anchor(640.0, 360.0, 720.0));
+
+        // Inject a ripple with amplitude just below the threshold.
+        let mut ripple = Ripple::new_primary(540.0, 360.0, SUB_ANCHOR_HUE);
+        ripple.amplitude = SUB_ANCHOR_THRESHOLD - 0.05; // below threshold
+        ripple.radius = 95.0; // just before node at dist=100
+        canvas.ripples.push(ripple);
+
+        let events = canvas.update(0.016);
+        assert_eq!(
+            events.len(),
+            0,
+            "Sub-Anchor must NOT trigger below amplitude threshold"
+        );
+    }
+
+    /// A Sub-Anchor IS triggered when the ripple amplitude exceeds the threshold.
+    #[test]
+    fn sub_anchor_triggers_above_threshold() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_sub_anchor(640.0, 360.0, 720.0));
+
+        // Inject a ripple with amplitude above the threshold.
+        let mut ripple = Ripple::new_primary(540.0, 360.0, SUB_ANCHOR_HUE);
+        ripple.amplitude = SUB_ANCHOR_THRESHOLD + 0.1; // above threshold
+        ripple.radius = 95.0;
+        canvas.ripples.push(ripple);
+
+        let events = canvas.update(0.016);
+        assert_eq!(
+            events.len(),
+            1,
+            "Sub-Anchor must trigger above amplitude threshold"
+        );
+        assert_eq!(
+            events[0].node_kind,
+            NodeKind::SubAnchor,
+            "StrikeEvent kind must be SubAnchor"
+        );
+    }
+
+    /// A Sub-Anchor triggered above threshold enters cooldown and cannot
+    /// immediately re-trigger (ADR-0004 applies).
+    #[test]
+    fn sub_anchor_cooldown_after_trigger() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_sub_anchor(640.0, 360.0, 720.0));
+
+        // First hit (above threshold) — triggers.
+        let mut r1 = Ripple::new_primary(540.0, 360.0, SUB_ANCHOR_HUE);
+        r1.amplitude = SUB_ANCHOR_THRESHOLD + 0.2;
+        r1.radius = 95.0;
+        canvas.ripples.push(r1);
+        let events1 = canvas.update(0.016);
+        assert_eq!(events1.len(), 1, "first strike should trigger");
+        assert!(canvas.nodes[0].in_cooldown(), "should be in cooldown");
+
+        // Second hit while in cooldown — must NOT trigger.
+        let mut r2 = Ripple::new_primary(540.0, 360.0, SUB_ANCHOR_HUE);
+        r2.amplitude = SUB_ANCHOR_THRESHOLD + 0.2;
+        r2.radius = 95.0;
+        canvas.ripples.push(r2);
+        let events2 = canvas.update(0.016);
+        assert_eq!(
+            events2.len(),
+            0,
+            "Sub-Anchor in cooldown must not re-trigger"
+        );
+    }
+
+    /// A Sub-Anchor spawned at the bottom has a frequency below the scale root
+    /// (pitch_offset_semitones = -12 by default).
+    #[test]
+    fn sub_anchor_frequency_is_below_scale_root() {
+        use crate::physics::scale::SCALE_D_MINOR_PENTATONIC;
+        let anchor = Node::new_sub_anchor(640.0, 360.0, 720.0);
+        let scale_root = SCALE_D_MINOR_PENTATONIC.root_hz;
+        let freq = anchor.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
+        assert!(
+            freq < scale_root,
+            "Sub-Anchor frequency ({freq:.1} Hz) must be below scale root ({scale_root:.1} Hz)"
+        );
+    }
+
+    // ── Scroll-wheel pitch offset ─────────────────────────────────────────────
+
+    /// Scroll up increases the pitch offset by one step.
+    #[test]
+    fn scroll_wheel_step_up_increases_offset() {
+        let mut node = Node::new_resonator(640.0, 360.0, 720.0);
+        assert_eq!(node.pitch_offset_semitones, 0);
+        node.step_pitch_offset(1);
+        assert_eq!(node.pitch_offset_semitones, 1);
+    }
+
+    /// Scroll down decreases the pitch offset.
+    #[test]
+    fn scroll_wheel_step_down_decreases_offset() {
+        let mut node = Node::new_resonator(640.0, 360.0, 720.0);
+        node.step_pitch_offset(-3);
+        assert_eq!(node.pitch_offset_semitones, -3);
+    }
+
+    /// Offset is clamped to +PITCH_OFFSET_MAX_SEMITONES when scrolling past the top.
+    #[test]
+    fn scroll_wheel_clamps_at_positive_max() {
+        let mut node = Node::new_resonator(640.0, 360.0, 720.0);
+        node.step_pitch_offset(PITCH_OFFSET_MAX_SEMITONES + 100); // way past the top
+        assert_eq!(
+            node.pitch_offset_semitones,
+            PITCH_OFFSET_MAX_SEMITONES,
+            "positive offset must clamp to +{PITCH_OFFSET_MAX_SEMITONES}"
+        );
+    }
+
+    /// Offset is clamped to −PITCH_OFFSET_MAX_SEMITONES when scrolling past the bottom.
+    #[test]
+    fn scroll_wheel_clamps_at_negative_max() {
+        let mut node = Node::new_resonator(640.0, 360.0, 720.0);
+        node.step_pitch_offset(-(PITCH_OFFSET_MAX_SEMITONES + 100));
+        assert_eq!(
+            node.pitch_offset_semitones,
+            -PITCH_OFFSET_MAX_SEMITONES,
+            "negative offset must clamp to -{PITCH_OFFSET_MAX_SEMITONES}"
+        );
+    }
+
+    /// pitch_offset_semitones shifts the assigned frequency by the expected ratio.
+    ///
+    /// +12 semitones → frequency doubles; -12 semitones → frequency halves.
+    #[test]
+    fn pitch_offset_shifts_assigned_freq_correctly() {
+        use crate::physics::scale::SCALE_D_MINOR_PENTATONIC;
+        let mut node = Node::new_resonator(640.0, 360.0, 720.0);
+        let base = node.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
+
+        node.step_pitch_offset(12); // +1 octave
+        let up = node.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
+        assert!(
+            (up / base - 2.0).abs() < 0.01,
+            "+12 semitones should double the frequency: base={base:.1}, up={up:.1}"
+        );
+
+        node.step_pitch_offset(-24); // back down 24 semitones = -1 octave from base
+        let down = node.assigned_freq(&SCALE_D_MINOR_PENTATONIC);
+        assert!(
+            (down / base - 0.5).abs() < 0.01,
+            "-12 semitones should halve the frequency: base={base:.1}, down={down:.1}"
+        );
+    }
+
+    /// Canvas::step_pitch_offset_at adjusts the node under the cursor.
+    #[test]
+    fn canvas_step_pitch_offset_at_hits_node() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_resonator(300.0, 300.0, 720.0));
+        let hit = canvas.step_pitch_offset_at(300.0, 300.0, 2);
+        assert!(hit, "should have hit the node");
+        assert_eq!(canvas.nodes[0].pitch_offset_semitones, 2);
+    }
+
+    /// Canvas::step_pitch_offset_at returns false and changes nothing when
+    /// the cursor is not over any node.
+    #[test]
+    fn canvas_step_pitch_offset_at_misses_returns_false() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_resonator(300.0, 300.0, 720.0));
+        let hit = canvas.step_pitch_offset_at(900.0, 900.0, 2);
+        assert!(!hit, "should miss when cursor is far from the node");
+        assert_eq!(canvas.nodes[0].pitch_offset_semitones, 0);
+    }
+
+    // ── Pause (Spacebar) ──────────────────────────────────────────────────────
+
+    /// Pausing holds emitter phase: time_until_emit does NOT decrease while
+    /// paused.  Unpausing resumes from the same phase value.
+    #[test]
+    fn pause_holds_emitter_phase() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        // Use a long beat interval so it won't fire during the test window.
+        canvas
+            .nodes
+            .push(Node::new_emitter(640.0, 360.0, 100.0, 720.0));
+        // Drain the immediate fire.
+        canvas.update(0.001);
+
+        // Record the phase before pausing.
+        let phase_before = match &canvas.nodes[0].state {
+            NodeState::Emitter { time_until_emit, .. } => *time_until_emit,
+            _ => panic!("expected emitter"),
+        };
+
+        // Pause and advance several frames.
+        canvas.toggle_pause();
+        assert!(canvas.paused, "canvas should be paused");
+        for _ in 0..10 {
+            canvas.update(0.016);
+        }
+
+        let phase_after_pause = match &canvas.nodes[0].state {
+            NodeState::Emitter { time_until_emit, .. } => *time_until_emit,
+            _ => panic!("expected emitter"),
+        };
+
+        // Phase must be unchanged — emitter held its position.
+        assert!(
+            (phase_before - phase_after_pause).abs() < 1e-5,
+            "emitter phase must not change while paused: \
+             before={phase_before:.6}, after={phase_after_pause:.6}"
+        );
+
+        // Unpause and advance one frame — phase should resume decrementing.
+        canvas.toggle_pause();
+        assert!(!canvas.paused, "canvas should be unpaused");
+        canvas.update(0.016);
+
+        let phase_after_resume = match &canvas.nodes[0].state {
+            NodeState::Emitter { time_until_emit, .. } => *time_until_emit,
+            _ => panic!("expected emitter"),
+        };
+
+        // After one frame the phase should have decreased by approximately dt.
+        let expected = phase_before - 0.016;
+        assert!(
+            (phase_after_resume - expected).abs() < 0.001,
+            "after unpausing, phase should resume: expected≈{expected:.4}, \
+             got={phase_after_resume:.4}"
+        );
+    }
+
+    /// Ripples continue to decay while paused (emitters hold phase but ripples
+    /// are not frozen).
+    #[test]
+    fn pause_ripples_keep_decaying() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        // Push a ripple directly.
+        let mut r = Ripple::new_primary(640.0, 360.0, EMITTER_HUE);
+        r.amplitude = 0.9;
+        canvas.ripples.push(r);
+
+        canvas.toggle_pause();
+        let amp_before = canvas.ripples[0].amplitude;
+
+        // Advance several frames while paused.
+        for _ in 0..10 {
+            canvas.update(0.016);
+        }
+
+        let amp_after = canvas.ripples[0].amplitude;
+        assert!(
+            amp_after < amp_before,
+            "ripple amplitude must decay while paused: before={amp_before:.4}, \
+             after={amp_after:.4}"
+        );
+    }
+
+    // ── Clear fade-out (C key) ────────────────────────────────────────────────
+
+    /// After begin_clear_fade(), clear_fade_remaining starts at CLEAR_FADE_SECS.
+    #[test]
+    fn clear_fade_timer_starts_at_full() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.begin_clear_fade();
+        assert!(
+            (canvas.clear_fade_remaining - CLEAR_FADE_SECS).abs() < 1e-5,
+            "clear_fade_remaining should equal CLEAR_FADE_SECS"
+        );
+    }
+
+    /// Ripple amplitudes decrease toward zero during the fade.
+    #[test]
+    fn clear_fade_decreases_ripple_amplitudes() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        let mut r = Ripple::new_primary(640.0, 360.0, EMITTER_HUE);
+        r.amplitude = 1.0;
+        canvas.ripples.push(r);
+        canvas.nodes.push(Node::new_resonator(300.0, 300.0, 720.0));
+
+        canvas.begin_clear_fade();
+        // Advance for a fraction of the fade duration.
+        canvas.update(CLEAR_FADE_SECS * 0.1);
+
+        // Amplitude should have been scaled below 1.0.
+        // After dt=0.05 s the scale factor ≈ (0.5 - 0.05) / 0.5 = 0.9 → amplitude ≤ 0.9.
+        // Also the normal AMPLITUDE_DECAY applies per tick, so it will be even lower.
+        assert!(
+            canvas.ripples[0].amplitude < 1.0,
+            "ripple amplitude must decrease during fade-out"
+        );
+    }
+
+    /// After the full fade duration, all nodes and ripples are cleared.
+    #[test]
+    fn clear_fade_clears_nodes_and_ripples_after_full_duration() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.nodes.push(Node::new_resonator(300.0, 300.0, 720.0));
+        canvas.nodes.push(Node::new_sub_anchor(600.0, 400.0, 720.0));
+
+        let mut r = Ripple::new_primary(640.0, 360.0, EMITTER_HUE);
+        r.amplitude = 1.0;
+        canvas.ripples.push(r);
+
+        canvas.begin_clear_fade();
+
+        // Advance in small steps past the full fade duration.
+        // Use dt > CLEAR_FADE_SECS so a single frame ends it.
+        canvas.update(CLEAR_FADE_SECS + 0.01);
+
+        assert!(
+            canvas.nodes.is_empty(),
+            "all nodes must be cleared after fade completes"
+        );
+        assert!(
+            canvas.ripples.is_empty(),
+            "all ripples must be cleared after fade completes"
+        );
+        assert_eq!(
+            canvas.clear_fade_remaining, 0.0,
+            "clear_fade_remaining must be 0 after clearing"
+        );
     }
 }
