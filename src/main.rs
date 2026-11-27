@@ -6,7 +6,10 @@ mod state;
 mod ui;
 
 use physics::wave_grid::{WaveGrid, COLS, ROWS};
-use physics::{Canvas, NodeKind, EMITTER_HUE, NODE_RADIUS, RESONATOR_HUE, RIPPLE_SPEED};
+use physics::{
+    Canvas, NodeKind, CLEAR_FADE_SECS, EMITTER_HUE, NODE_RADIUS, RESONATOR_HUE, RIPPLE_SPEED,
+    SUB_ANCHOR_HUE,
+};
 use state::AudioCommand;
 
 /// Background colour: deep-space pitch black (`#04070D`) from the visual spec.
@@ -161,21 +164,31 @@ async fn main() {
 
         // ── Input ──────────────────────────────────────────────────────────
 
-        // Key 1 / Key 2: change active node kind.
+        // Key 1 / Key 2 / Key 3: change active node kind.
         if is_key_pressed(KeyCode::Key1) {
             canvas.active_kind = NodeKind::PulseEmitter;
         }
         if is_key_pressed(KeyCode::Key2) {
             canvas.active_kind = NodeKind::Resonator;
         }
+        if is_key_pressed(KeyCode::Key3) {
+            canvas.active_kind = NodeKind::SubAnchor;
+        }
 
-        // S: cycle the active scale (D Min Pent → C Lydian → F# Hirajoshi →
-        //    A Dorian → wraps back).  Every existing node requantizes on its
-        //    next strike because frequency is derived from (degree, active_scale)
-        //    at trigger time.  HUD display: ticket #10 (Scale Selector widget);
-        //    for now the active scale name appears in the bottom HUD strip.
+        // S: cycle the active scale.
         if is_key_pressed(KeyCode::S) {
             canvas.cycle_scale();
+        }
+
+        // Spacebar: toggle Pause (GLOSSARY: Pause).
+        // Existing ripples keep decaying; emitters hold their phase.
+        if is_key_pressed(KeyCode::Space) {
+            canvas.toggle_pause();
+        }
+
+        // C: begin soft canvas fade-out (clears nodes + ripples after ~0.5 s).
+        if is_key_pressed(KeyCode::C) {
+            canvas.begin_clear_fade();
         }
 
         let (mx, my) = mouse_position();
@@ -200,23 +213,42 @@ async fn main() {
             canvas.remove_node_at(mx, my);
         }
 
+        // Scroll wheel on a node: step pitch offset ±1 semitone per tick.
+        // macroquad mouse_wheel() returns (x_delta, y_delta); y is positive
+        // when scrolling up and negative when scrolling down.
+        let (_, scroll_y) = mouse_wheel();
+        if scroll_y != 0.0 {
+            let delta = if scroll_y > 0.0 { 1 } else { -1 };
+            canvas.step_pitch_offset_at(mx, my, delta);
+        }
+
         // ── Physics update ─────────────────────────────────────────────────
         let strikes = canvas.update(dt);
 
-        // Handle strike events: push TriggerNote to audio; spawn secondary ripples.
+        // Handle strike events: push TriggerNote to audio.
+        // Resonators also spawn a secondary ripple; Sub-Anchors do not.
         for strike in &strikes {
+            let (velocity, timbre) = match strike.node_kind {
+                // Sub-Anchor: low-octave drone — higher velocity, rounder timbre.
+                NodeKind::SubAnchor => {
+                    ((strike.amplitude * 0.9).clamp(0.3, 0.9), 0.1)
+                }
+                // Resonator (and anything else): standard voice.
+                _ => ((strike.amplitude * 0.8).clamp(0.1, 0.9), 0.25),
+            };
             let cmd = AudioCommand::TriggerNote {
                 freq_hz: strike.freq_hz,
-                // Velocity from ripple amplitude (clamped to a musical range).
-                velocity: (strike.amplitude * 0.8).clamp(0.1, 0.9),
+                velocity,
                 pan: strike.pan,
-                timbre: 0.25, // slight triangle warmth
+                timbre,
             };
             // ADR-0001: drop newest on full ring.
             let _ = producer.push(cmd);
 
-            // Spawn the secondary ripple from the struck resonator's position.
-            canvas.spawn_secondary_ripple(strike.node_x, strike.node_y);
+            // Resonators emit a secondary ripple; Sub-Anchors are silent emitters.
+            if strike.node_kind == NodeKind::Resonator {
+                canvas.spawn_secondary_ripple(strike.node_x, strike.node_y);
+            }
         }
 
         // ── Wave Grid update ────────────────────────────────────────────────
@@ -253,6 +285,12 @@ async fn main() {
         gl_use_default_material();
 
         // Draw nodes on top of the water shader.
+        // During a fade-out, scale node alpha so they visually fade with the ripples.
+        let node_alpha = if canvas.clear_fade_remaining > 0.0 {
+            (canvas.clear_fade_remaining / CLEAR_FADE_SECS).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         for node in &canvas.nodes {
             let (hue, saturation) = match node.kind {
                 NodeKind::PulseEmitter => (EMITTER_HUE, 0.85_f32),
@@ -264,28 +302,38 @@ async fn main() {
                         (RESONATOR_HUE, 0.75_f32)
                     }
                 }
+                NodeKind::SubAnchor => {
+                    if node.in_cooldown() {
+                        (SUB_ANCHOR_HUE, 1.0_f32)
+                    } else {
+                        (SUB_ANCHOR_HUE, 0.80_f32)
+                    }
+                }
             };
-            let fill = hsv_to_color(hue, saturation, 0.9, 1.0);
-            let outline = hsv_to_color(hue, 0.4, 1.0, 0.8);
+            let fill = hsv_to_color(hue, saturation, 0.9, node_alpha);
+            let outline = hsv_to_color(hue, 0.4, 1.0, node_alpha * 0.8);
             draw_circle(node.x, node.y, NODE_RADIUS, fill);
             draw_circle_lines(node.x, node.y, NODE_RADIUS, 1.5, outline);
         }
 
         // ── Minimal HUD strip ──────────────────────────────────────────────
-        // Bottom row: node selector + scale selector.
+        // Bottom row: node selector + scale selector + PAUSED indicator.
         // Active items are drawn in WHITE over the DARKGRAY base label.
         //
         // Layout:
-        //   [1] Emitter  [2] Resonator        [S] < D Min Pent >
-        //   ← node selector →                 ← scale selector →
+        //   [1] Emitter  [2] Resonator  [3] Sub      [S] < D Min Pent >
+        //   ← node selector →                        ← scale selector →
+        //
+        //   PAUSED (shown in yellow at centre when paused)
         //
         // Full HUD widget (ticket #10) will replace this strip.
         {
             // Node selector.
-            let node_label = "[1] Emitter  [2] Resonator";
+            let node_label = "[1] Emitter  [2] Resonator  [3] Sub";
             let active_node_label = match canvas.active_kind {
                 NodeKind::PulseEmitter => "[1]",
                 NodeKind::Resonator => "[2]",
+                NodeKind::SubAnchor => "[3]",
             };
             draw_text(node_label, 16.0, screen_height() - 20.0, 18.0, DARKGRAY);
             draw_text(active_node_label, 16.0, screen_height() - 20.0, 18.0, WHITE);
@@ -302,6 +350,19 @@ async fn main() {
                 18.0,
                 WHITE,
             );
+
+            // PAUSED indicator (GLOSSARY: Pause — "a PAUSED tag shows in the HUD bar").
+            if canvas.paused {
+                let paused_label = "PAUSED";
+                let paused_x = screen_width() * 0.5 - paused_label.len() as f32 * 5.0;
+                draw_text(
+                    paused_label,
+                    paused_x,
+                    screen_height() - 20.0,
+                    18.0,
+                    YELLOW,
+                );
+            }
         }
 
         next_frame().await;
@@ -379,6 +440,40 @@ mod tests {
             .count();
         assert_eq!(emitter_count, 1);
         assert_eq!(resonator_count, 6);
+    }
+
+    /// Key 3 selects Sub-Anchor as the active node kind.
+    #[test]
+    fn sub_anchor_node_kind_exists() {
+        let canvas = Canvas::new(1280.0, 720.0);
+        // The default kind is PulseEmitter; SubAnchor can be set.
+        assert_eq!(canvas.active_kind, NodeKind::PulseEmitter);
+        let mut canvas2 = Canvas::new(1280.0, 720.0);
+        canvas2.active_kind = NodeKind::SubAnchor;
+        assert_eq!(canvas2.active_kind, NodeKind::SubAnchor);
+    }
+
+    /// Canvas starts unpaused; toggle_pause flips the state.
+    #[test]
+    fn canvas_starts_unpaused_toggle_works() {
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        assert!(!canvas.paused, "canvas should start unpaused");
+        canvas.toggle_pause();
+        assert!(canvas.paused, "canvas should be paused after first toggle");
+        canvas.toggle_pause();
+        assert!(!canvas.paused, "canvas should be unpaused after second toggle");
+    }
+
+    /// begin_clear_fade sets clear_fade_remaining to CLEAR_FADE_SECS.
+    #[test]
+    fn begin_clear_fade_sets_timer() {
+        use physics::CLEAR_FADE_SECS;
+        let mut canvas = Canvas::new(1280.0, 720.0);
+        canvas.begin_clear_fade();
+        assert!(
+            (canvas.clear_fade_remaining - CLEAR_FADE_SECS).abs() < 1e-5,
+            "clear_fade_remaining should be set to CLEAR_FADE_SECS"
+        );
     }
 
     /// After seeding, the emitter is near the canvas centre.
