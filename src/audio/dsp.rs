@@ -91,6 +91,10 @@ pub struct SvfLowPass {
     /// Damping coefficient: controls Q (fixed at 1/√2 ≈ 0.707).
     q_coeff: f32,
     sample_rate: f32,
+    /// Last cutoff Hz seen by `set_cutoff` — skips the transcendental
+    /// computation when the value hasn't changed (saves 16 sin() calls/frame
+    /// while the Depth knob is idle, which is most of the time).
+    last_cutoff_hz: f32,
 }
 
 impl SvfLowPass {
@@ -105,6 +109,7 @@ impl SvfLowPass {
             f_coeff: 0.0,
             q_coeff: q.max(0.01),
             sample_rate,
+            last_cutoff_hz: f32::NEG_INFINITY, // force coefficient computation on first call
         };
         filter.set_cutoff(cutoff_hz);
         filter
@@ -118,8 +123,16 @@ impl SvfLowPass {
     /// the theoretical limit is `fc < sr × asin(q)/π ≈ sr × 0.25`; we apply
     /// a 10% safety margin, yielding `sr × 0.22` (≈ 9.7 kHz at 44.1 kHz —
     /// more than enough for the ambient "underwater depth" effect).
+    ///
+    /// The `sin()` is skipped when `cutoff_hz` hasn't changed since the last
+    /// call, avoiding 16 redundant transcendental calls per output frame while
+    /// the Depth knob is idle.
     #[inline(always)]
     pub fn set_cutoff(&mut self, cutoff_hz: f32) {
+        if cutoff_hz == self.last_cutoff_hz {
+            return;
+        }
+        self.last_cutoff_hz = cutoff_hz;
         let max_cutoff = self.sample_rate * 0.22;
         let cutoff = cutoff_hz.clamp(20.0, max_cutoff);
         self.f_coeff = 2.0 * (std::f32::consts::PI * cutoff / self.sample_rate).sin();
@@ -137,9 +150,13 @@ impl SvfLowPass {
     }
 
     /// Reset internal state to zero (useful for voice retrigger).
+    ///
+    /// Also invalidates the cutoff cache so the next `set_cutoff` call
+    /// always recomputes even if the frequency hasn't changed.
     pub fn reset(&mut self) {
         self.low = 0.0;
         self.band = 0.0;
+        self.last_cutoff_hz = f32::NEG_INFINITY;
     }
 }
 
