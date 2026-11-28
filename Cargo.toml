@@ -1,0 +1,15 @@
+[package]
+name = "aetherion"
+version = "0.1.0"
+edition = "2021"
+description = "Generative space-water ambient synthesizer"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "aetherion"
+path = "src/main.rs"
+
+[dependencies]
+macroquad = "0.4"
+cpal = "0.15"
+rtrb = "0.3"
